@@ -5,11 +5,19 @@ import {
   ChevronUp,
   Copy,
   Download,
+  Eye,
+  EyeOff,
+  RefreshCw,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
-import { AppSettings, RecordsMap, validateBackupPayload } from '../utils/wellness';
+import {
+  AppSettings,
+  RecordsMap,
+  maskGasUrl,
+  validateBackupPayload,
+} from '../utils/wellness';
 import { APPS_SCRIPT_SAMPLE, downloadTextFile } from '../utils/storage';
 
 interface SettingsModalProps {
@@ -20,6 +28,8 @@ interface SettingsModalProps {
   records: RecordsMap;
   onImportBackup: (records: RecordsMap, settings?: Partial<AppSettings>) => void;
   onClearAllRecords: () => void;
+  onSyncCloud: (overrideUrl?: string, overrideToken?: string) => Promise<{ ok: boolean; message: string }>;
+  syncing: boolean;
 }
 
 export function SettingsModal({
@@ -30,10 +40,16 @@ export function SettingsModal({
   records,
   onImportBackup,
   onClearAllRecords,
+  onSyncCloud,
+  syncing,
 }: SettingsModalProps) {
   const [urlInput, setUrlInput] = useState(settings.gasWebAppUrl);
+  const [tokenInput, setTokenInput] = useState(settings.gasToken);
   const [autoUpload, setAutoUpload] = useState(settings.autoUploadWeekly);
+  const [revealUrl, setRevealUrl] = useState(false);
+  const [revealToken, setRevealToken] = useState(false);
   const [savedToast, setSavedToast] = useState(false);
+  const [syncNotice, setSyncNotice] = useState<{ ok: boolean; message: string } | null>(null);
   const [backupMessage, setBackupMessage] = useState<{ ok: boolean; text: string } | null>(null);
   const [showGuide, setShowGuide] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
@@ -43,12 +59,17 @@ export function SettingsModal({
   useEffect(() => {
     if (open) {
       setUrlInput(settings.gasWebAppUrl);
+      setTokenInput(settings.gasToken);
       setAutoUpload(settings.autoUploadWeekly);
+      // Keep saved endpoint masked by default on modal open
+      setRevealUrl(!settings.gasWebAppUrl);
+      setRevealToken(false);
       setSavedToast(false);
+      setSyncNotice(null);
       setBackupMessage(null);
       setConfirmClear(false);
     }
-  }, [open, settings.gasWebAppUrl, settings.autoUploadWeekly]);
+  }, [open, settings.gasWebAppUrl, settings.gasToken, settings.autoUploadWeekly]);
 
   useEffect(() => {
     if (!open) return;
@@ -62,21 +83,40 @@ export function SettingsModal({
   if (!open) return null;
 
   const handleSave = () => {
-    onSaveSettings({
+    const trimmedUrl = urlInput.trim();
+    const nextSettings: AppSettings = {
       ...settings,
-      gasWebAppUrl: urlInput.trim(),
+      gasWebAppUrl: trimmedUrl,
+      gasToken: tokenInput.trim(),
       autoUploadWeekly: autoUpload,
-    });
+    };
+    onSaveSettings(nextSettings);
+    if (trimmedUrl) {
+      setRevealUrl(false);
+    }
+    setRevealToken(false);
     setSavedToast(true);
     setTimeout(() => setSavedToast(false), 2000);
   };
 
+  const handlePullCloud = async () => {
+    setSyncNotice(null);
+    const result = await onSyncCloud(urlInput.trim(), tokenInput.trim());
+    setSyncNotice(result);
+  };
+
   const handleExportJson = () => {
+    // Exclude sensitive GAS endpoint & token from exported backup files
     const payload = {
       exportedAt: new Date().toISOString(),
       app: '暖暖身心日記',
       records,
-      settings,
+      settings: {
+        autoUploadWeekly: settings.autoUploadWeekly,
+        lastUploadAt: settings.lastUploadAt,
+        lastUploadFilename: settings.lastUploadFilename,
+        lastUploadDateKey: settings.lastUploadDateKey,
+      },
     };
     const dateStamp = new Date().toISOString().slice(0, 10);
     downloadTextFile(
@@ -86,7 +126,7 @@ export function SettingsModal({
     );
     setBackupMessage({
       ok: true,
-      text: `已匯出 ${Object.keys(records).length} 天的完整備份檔案。`,
+      text: `已匯出 ${Object.keys(records).length} 天紀錄（已自動排除 GAS 端點與金鑰）。`,
     });
   };
 
@@ -136,6 +176,8 @@ export function SettingsModal({
       })
     : '尚未上傳過';
 
+  const hasSavedUrl = Boolean(urlInput.trim());
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#5C4B3B]/45 backdrop-blur-xs"
@@ -150,7 +192,7 @@ export function SettingsModal({
         {/* Header */}
         <div className="flex items-center justify-between gap-3 p-5 border-b border-[#EFE3D3]">
           <h2 id="settings-modal-title" className="text-lg sm:text-xl font-bold text-[#5C4B3B]">
-            設定與資料備份
+            設定與雲端同步
           </h2>
           <button
             type="button"
@@ -165,28 +207,100 @@ export function SettingsModal({
         {/* Body */}
         <div className="flex-1 overflow-auto p-5 space-y-6">
           {/* Google Drive Apps Script Upload Section */}
-          <div className="space-y-3">
+          <div className="space-y-3.5">
             <h3 className="text-base font-bold text-[#5C4B3B]">
-              Google 雲端硬碟自動上傳
+              Google 雲端硬碟 / GAS 同步設定
             </h3>
 
+            {/* Masked GAS Endpoint URL */}
             <div>
-              <label
-                htmlFor="gas-url-input"
-                className="block text-sm font-bold text-[#7E6B58] mb-1.5"
-              >
-                Google Apps Script Web App 網址
-              </label>
-              <input
-                id="gas-url-input"
-                type="url"
-                value={urlInput}
-                onChange={(e) => setUrlInput(e.target.value)}
-                placeholder="https://script.google.com/macros/s/....../exec"
-                className="w-full min-h-[44px] rounded-xl bg-[#FAF4EC] border border-[#E5D3BC] px-3.5 py-2 text-sm text-[#5C4B3B] placeholder:text-[#A48F7C] focus:bg-[#FFFDFA] focus:border-[#74BA99] focus:outline-none"
-              />
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <label
+                  htmlFor="gas-url-input"
+                  className="text-sm font-bold text-[#7E6B58]"
+                >
+                  GAS Web App 網址（僅存於本機）
+                </label>
+                {hasSavedUrl && (
+                  <button
+                    type="button"
+                    onClick={() => setRevealUrl((prev) => !prev)}
+                    className="text-xs font-bold text-[#27688A] hover:underline inline-flex items-center gap-1"
+                  >
+                    {revealUrl ? (
+                      <>
+                        <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
+                        遮罩顯示
+                      </>
+                    ) : (
+                      <>
+                        <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+                        顯示／編輯
+                      </>
+                    )}
+                  </button>
+                )}
+              </div>
+
+              {!revealUrl && hasSavedUrl ? (
+                <div
+                  data-testid="masked-gas-url"
+                  className="w-full min-h-[44px] rounded-xl bg-[#FAF4EC] border border-[#E5D3BC] px-3.5 py-2.5 text-sm font-mono text-[#5C4B3B] flex items-center justify-between gap-2 overflow-hidden"
+                >
+                  <span className="truncate">{maskGasUrl(urlInput)}</span>
+                  <span className="text-xs font-sans font-bold text-[#236B4A] whitespace-nowrap shrink-0">
+                    已遮罩保護
+                  </span>
+                </div>
+              ) : (
+                <input
+                  id="gas-url-input"
+                  type="url"
+                  value={urlInput}
+                  onChange={(e) => setUrlInput(e.target.value)}
+                  placeholder="https://script.google.com/macros/s/....../exec"
+                  autoComplete="off"
+                  className="w-full min-h-[44px] rounded-xl bg-[#FAF4EC] border border-[#E5D3BC] px-3.5 py-2 text-sm text-[#5C4B3B] placeholder:text-[#A48F7C] focus:bg-[#FFFDFA] focus:border-[#74BA99] focus:outline-none"
+                />
+              )}
             </div>
 
+            {/* Optional Sync Token */}
+            <div>
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <label
+                  htmlFor="gas-token-input"
+                  className="text-sm font-bold text-[#7E6B58]"
+                >
+                  同步金鑰 Token（選填，對應 GAS 指令碼屬性 SYNC_TOKEN）
+                </label>
+              </div>
+              <div className="relative flex items-center">
+                <input
+                  id="gas-token-input"
+                  type={revealToken ? 'text' : 'password'}
+                  value={tokenInput}
+                  onChange={(e) => setTokenInput(e.target.value)}
+                  placeholder="若 GAS 有設定驗證金鑰，請在此填入"
+                  autoComplete="off"
+                  className="w-full min-h-[44px] rounded-xl bg-[#FAF4EC] border border-[#E5D3BC] pl-3.5 pr-12 py-2 text-sm text-[#5C4B3B] placeholder:text-[#A48F7C] focus:bg-[#FFFDFA] focus:border-[#74BA99] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => setRevealToken((prev) => !prev)}
+                  aria-label={revealToken ? '隱藏同步金鑰' : '顯示同步金鑰'}
+                  className="absolute right-1.5 min-h-[36px] min-w-[36px] rounded-lg text-[#7E6B58] hover:text-[#5C4B3B] flex items-center justify-center"
+                >
+                  {revealToken ? (
+                    <EyeOff className="w-4 h-4" aria-hidden="true" />
+                  ) : (
+                    <Eye className="w-4 h-4" aria-hidden="true" />
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {/* Auto upload weekly switch */}
             <div className="flex items-start justify-between gap-3 pt-1">
               <div className="min-w-0">
                 <label
@@ -232,19 +346,45 @@ export function SettingsModal({
 
               <button
                 type="button"
+                disabled={syncing}
+                onClick={() => void handlePullCloud()}
+                className="btn-bouncy choice-lip min-h-[44px] px-4 py-2 rounded-2xl bg-[#DCEFFA] border-2 border-[#8DC9EA] text-[#235F80] font-bold text-sm inline-flex items-center gap-2 disabled:opacity-60"
+              >
+                <RefreshCw
+                  className={`w-4 h-4 ${syncing ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                {syncing ? '同步中……' : '拉取雲端狀態／同步紀錄'}
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setShowGuide((prev) => !prev)}
                 className="btn-bouncy min-h-[44px] px-3 py-2 rounded-xl text-sm font-bold text-[#7E6B58] hover:text-[#5C4B3B] hover:bg-[#F5EBDE] inline-flex items-center gap-1"
               >
-                查看 Apps Script 範例
+                Apps Script 範例
                 {showGuide ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
               </button>
             </div>
+
+            {syncNotice && (
+              <p
+                role="status"
+                className={`text-sm font-bold px-3.5 py-2 rounded-xl ${
+                  syncNotice.ok
+                    ? 'bg-[#E8F8F0] text-[#236B4A] border border-[#96DAB8]'
+                    : 'bg-[#FFEBF0] text-[#942B49] border border-[#F2A3B8]'
+                }`}
+              >
+                {syncNotice.message}
+              </p>
+            )}
 
             {showGuide && (
               <div className="animate-pop-in rounded-2xl bg-[#FAF4EC] border border-[#E5D3BC] p-3.5 space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <p className="text-xs font-bold text-[#5C4B3B]">
-                    貼入 Google Apps Script → 部署為「網頁應用程式」（存取權限：所有人）
+                    支援 doPost（upload_weekly_md）與 doGet（狀態拉取）
                   </p>
                   <button
                     type="button"
@@ -269,7 +409,7 @@ export function SettingsModal({
             <div>
               <h3 className="text-base font-bold text-[#5C4B3B]">備份與還原</h3>
               <p className="text-xs sm:text-sm text-[#7E6B58] mt-0.5">
-                所有紀錄都儲存在這台裝置的瀏覽器中，建議定期匯出 JSON 備份以免快取清除遺失。
+                所有紀錄都儲存在這台裝置的瀏覽器中。匯出 JSON 時會自動排除 GAS 網址與金鑰，請勿將個人備份檔上傳至公開 GitHub 儲存庫。
               </p>
             </div>
 

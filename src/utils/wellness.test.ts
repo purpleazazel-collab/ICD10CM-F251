@@ -1,11 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildGasGetUrl,
   buildWeeklyReport,
   calculateCheckCount,
   createEmptyEntry,
   createSeedRecords,
   getLightInfo,
+  maskGasUrl,
+  parseCloudSyncResponse,
   setSleepNormal,
   shouldAutoUploadWeekly,
   toggleSleepIssue,
@@ -97,6 +100,7 @@ test('shouldAutoUploadWeekly checks toggle, URL, Sunday, and 7-day cadence', () 
     shouldAutoUploadWeekly(
       {
         gasWebAppUrl: 'https://script.google.com/macros/s/abc/exec',
+        gasToken: '',
         autoUploadWeekly: false,
         lastUploadAt: null,
         lastUploadFilename: null,
@@ -111,6 +115,7 @@ test('shouldAutoUploadWeekly checks toggle, URL, Sunday, and 7-day cadence', () 
     shouldAutoUploadWeekly(
       {
         gasWebAppUrl: '',
+        gasToken: '',
         autoUploadWeekly: true,
         lastUploadAt: null,
         lastUploadFilename: null,
@@ -126,6 +131,7 @@ test('shouldAutoUploadWeekly checks toggle, URL, Sunday, and 7-day cadence', () 
     shouldAutoUploadWeekly(
       {
         gasWebAppUrl: 'https://script.google.com/macros/s/abc/exec',
+        gasToken: '',
         autoUploadWeekly: true,
         lastUploadAt: new Date(2026, 11, 25, 10, 0, 0).toISOString(),
         lastUploadFilename: 'a.md',
@@ -141,6 +147,7 @@ test('shouldAutoUploadWeekly checks toggle, URL, Sunday, and 7-day cadence', () 
     shouldAutoUploadWeekly(
       {
         gasWebAppUrl: 'https://script.google.com/macros/s/abc/exec',
+        gasToken: '',
         autoUploadWeekly: true,
         lastUploadAt: sunday.toISOString(),
         lastUploadFilename: 'a.md',
@@ -156,6 +163,7 @@ test('shouldAutoUploadWeekly checks toggle, URL, Sunday, and 7-day cadence', () 
     shouldAutoUploadWeekly(
       {
         gasWebAppUrl: 'https://script.google.com/macros/s/abc/exec',
+        gasToken: '',
         autoUploadWeekly: true,
         lastUploadAt: new Date(2026, 11, 20, 10, 0, 0).toISOString(),
         lastUploadFilename: 'a.md',
@@ -171,6 +179,7 @@ test('shouldAutoUploadWeekly checks toggle, URL, Sunday, and 7-day cadence', () 
     shouldAutoUploadWeekly(
       {
         gasWebAppUrl: 'https://script.google.com/macros/s/abc/exec',
+        gasToken: '',
         autoUploadWeekly: true,
         lastUploadAt: new Date(2026, 11, 27, 10, 0, 0).toISOString(),
         lastUploadFilename: 'a.md',
@@ -194,4 +203,54 @@ test('validateBackupPayload accepts valid backups and rejects malformed JSON', (
 
   const invalid = validateBackupPayload({ hello: 'world' });
   assert.equal(invalid.valid, false);
+});
+
+test('maskGasUrl masks deployment id while keeping origin and exec suffix', () => {
+  const url =
+    'https://script.google.com/macros/s/AKfycbz1234567890abcdefXYZ/exec';
+  const masked = maskGasUrl(url);
+  assert.equal(
+    masked,
+    'https://script.google.com/macros/s/AKfy••••••XYZ/exec'
+  );
+  assert.equal(maskGasUrl(''), '');
+});
+
+test('buildGasGetUrl always appends cache-busting timestamp and optional token', () => {
+  const clean = buildGasGetUrl(
+    'https://script.google.com/macros/s/demo123/exec',
+    1700000000000
+  );
+  assert.equal(
+    clean,
+    'https://script.google.com/macros/s/demo123/exec?t=1700000000000'
+  );
+
+  const withQuery = buildGasGetUrl(
+    'https://script.google.com/macros/s/demo123/exec?mode=status',
+    1700000000123,
+    'my-token'
+  );
+  assert.equal(
+    withQuery,
+    'https://script.google.com/macros/s/demo123/exec?mode=status&t=1700000000123&token=my-token'
+  );
+});
+
+test('parseCloudSyncResponse validates remote payload and optional records', () => {
+  const errRes = parseCloudSyncResponse({ ok: false, error: 'token invalid' });
+  assert.equal(errRes.ok, false);
+  assert.equal(errRes.message, 'token invalid');
+
+  const seed = createSeedRecords('2026-12-29');
+  const okRes = parseCloudSyncResponse({
+    ok: true,
+    lastUploadAt: '2026-12-28T10:00:00.000Z',
+    lastUploadFilename: '身心紀錄週報_2026-12-22_至_2026-12-28.md',
+    fileCount: 4,
+    records: seed,
+  });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.fileCount, 4);
+  assert.equal(okRes.importedCount, 6);
 });

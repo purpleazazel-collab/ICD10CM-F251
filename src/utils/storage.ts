@@ -1,11 +1,14 @@
 import {
   AppSettings,
+  CloudSyncSummary,
   DEFAULT_SETTINGS,
   RecordsMap,
+  buildGasGetUrl,
   createSeedRecords,
   getLocalDateString,
   isValidEntry,
   normalizeEntry,
+  parseCloudSyncResponse,
 } from './wellness';
 
 const RECORDS_STORAGE_KEY = 'warm_wellness_diary_records_v1';
@@ -56,6 +59,7 @@ export function loadSettings(): AppSettings {
       return {
         gasWebAppUrl:
           typeof parsed.gasWebAppUrl === 'string' ? parsed.gasWebAppUrl : '',
+        gasToken: typeof parsed.gasToken === 'string' ? parsed.gasToken : '',
         autoUploadWeekly: Boolean(parsed.autoUploadWeekly),
         lastUploadAt:
           typeof parsed.lastUploadAt === 'string' ? parsed.lastUploadAt : null,
@@ -83,11 +87,7 @@ export function saveSettings(settings: AppSettings): void {
   }
 }
 
-export async function uploadReportToGas(
-  url: string,
-  filename: string,
-  content: string
-): Promise<{ ok: boolean; message: string }> {
+function validateGasEndpoint(url: string): { ok: true; value: string } | { ok: false; message: string } {
   const trimmed = url.trim();
   if (!trimmed) {
     return { ok: false, message: '請先在右上角「設定」中填入 Google Apps Script 網址喔。' };
@@ -100,14 +100,34 @@ export async function uploadReportToGas(
     return { ok: false, message: '網址格式看起來不正確，請確認是否為完整的 https:// 網址。' };
   }
 
-  if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
-    return { ok: false, message: '只支援 https:// 開頭的 Google Apps Script Web App 網址。' };
+  if (parsedUrl.protocol !== 'https:') {
+    return { ok: false, message: '為了保護個人資料傳輸安全，只支援 https:// 開頭的 GAS Web App 網址。' };
   }
 
-  const payload = JSON.stringify({ filename, content });
+  return { ok: true, value: trimmed };
+}
+
+export async function uploadReportToGas(
+  url: string,
+  token: string,
+  filename: string,
+  content: string
+): Promise<{ ok: boolean; message: string }> {
+  const check = validateGasEndpoint(url);
+  if (!check.ok) {
+    return { ok: false, message: check.message };
+  }
+
+  // Match the 5-layer architecture contract using text/plain to avoid CORS preflight
+  const payload = JSON.stringify({
+    action: 'upload_weekly_md',
+    token: token.trim(),
+    filename,
+    content,
+  });
 
   try {
-    const res = await fetch(trimmed, {
+    const res = await fetch(check.value, {
       method: 'POST',
       mode: 'no-cors',
       headers: {
@@ -119,12 +139,59 @@ export async function uploadReportToGas(
     if (res.type === 'opaque' || res.ok) {
       return {
         ok: true,
-        message: `已送出「${filename}」至 Google 雲端硬碟！`,
+        message: `已送出「${filename}」至 Google 雲端硬碟！（action: upload_weekly_md）`,
       };
     }
     return { ok: false, message: `上傳失敗（狀態碼 ${res.status}），請檢查腳本權限設定。` };
   } catch {
     return { ok: false, message: '網路連線或網址無法存取，請稍後再試一次。' };
+  }
+}
+
+export async function fetchCloudStatusFromGas(
+  url: string,
+  token: string
+): Promise<CloudSyncSummary> {
+  const check = validateGasEndpoint(url);
+  if (!check.ok) {
+    return {
+      ok: false,
+      lastUploadAt: null,
+      lastUploadFilename: null,
+      fileCount: null,
+      message: check.message,
+    };
+  }
+
+  // Always append ?t=${Date.now()} to bypass browser and Cloudflare edge caches
+  const targetUrl = buildGasGetUrl(check.value, Date.now(), token);
+
+  try {
+    const res = await fetch(targetUrl, {
+      method: 'GET',
+      cache: 'no-store',
+    });
+
+    if (!res.ok) {
+      return {
+        ok: false,
+        lastUploadAt: null,
+        lastUploadFilename: null,
+        fileCount: null,
+        message: `拉取失敗（狀態碼 ${res.status}），請確認 GAS 已實作 doGet 並設為「所有人可存取」。`,
+      };
+    }
+
+    const data = (await res.json()) as unknown;
+    return parseCloudSyncResponse(data);
+  } catch {
+    return {
+      ok: false,
+      lastUploadAt: null,
+      lastUploadFilename: null,
+      fileCount: null,
+      message: '無法讀取雲端狀態（可能未實作 doGet 或受到瀏覽器跨域限制），但 POST 上傳不受影響。',
+    };
   }
 }
 
@@ -140,13 +207,69 @@ export function downloadTextFile(filename: string, content: string, mimeType: st
   URL.revokeObjectURL(url);
 }
 
-export const APPS_SCRIPT_SAMPLE = `function doPost(e) {
-  var data = JSON.parse(e.postData.contents);
-  var folderName = '暖暖身心日記週報';
-  var folders = DriveApp.getFoldersByName(folderName);
-  var folder = folders.hasNext() ? folders.next() : DriveApp.createFolder(folderName);
-  var file = folder.createFile(data.filename, data.content, MimeType.PLAIN_TEXT);
+export const APPS_SCRIPT_SAMPLE = `// 請在「專案設定 > 指令碼屬性」新增 SYNC_TOKEN（不要把金鑰寫死在程式碼裡）
+var FOLDER_NAME = '暖暖身心日記週報';
+
+function getOrCreateFolder_() {
+  var folders = DriveApp.getFoldersByName(FOLDER_NAME);
+  return folders.hasNext() ? folders.next() : DriveApp.createFolder(FOLDER_NAME);
+}
+
+function checkToken_(token) {
+  var expected = PropertiesService.getScriptProperties().getProperty('SYNC_TOKEN');
+  if (!expected) return true;
+  return token === expected;
+}
+
+function doPost(e) {
+  var data = JSON.parse(e.postData.contents || '{}');
+  if (!checkToken_(data.token || '')) {
+    return ContentService
+      .createTextOutput(JSON.stringify({ ok: false, error: 'Unauthorized' }))
+      .setMimeType(ContentService.MimeType.JSON);
+  }
+
+  if (data.action === 'upload_weekly_md') {
+    var folder = getOrCreateFolder_();
+    var file = folder.createFile(data.filename, data.content, MimeType.PLAIN_TEXT);
+    var props = PropertiesService.getScriptProperties();
+    props.setProperty('LAST_UPLOAD_AT', new Date().toISOString());
+    props.setProperty('LAST_UPLOAD_FILENAME', data.filename);
+
+    // 可選：若有綁定試算表，可在這裡 appendRow 寫入索引紀錄
+    return ContentService
+      .createTextOutput(JSON.stringify({ ok: true, id: file.getId() }))
+      .setMimeType(ContentService.MimeType.JSON);
+  }
+
   return ContentService
-    .createTextOutput(JSON.stringify({ ok: true, id: file.getId() }))
+    .createTextOutput(JSON.stringify({ ok: false, error: 'Unknown action' }))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function doGet(e) {
+  var token = (e && e.parameter && e.parameter.token) || '';
+  if (!checkToken_(token)) {
+    return ContentService
+      .createTextOutput(JSON.stringify({ ok: false, error: '同步金鑰不符' }))
+      .setMimeType(ContentService.MimeType.JSON);
+  }
+
+  var props = PropertiesService.getScriptProperties();
+  var folder = getOrCreateFolder_();
+  var files = folder.getFiles();
+  var count = 0;
+  while (files.hasNext()) {
+    files.next();
+    count++;
+  }
+
+  return ContentService
+    .createTextOutput(JSON.stringify({
+      ok: true,
+      lastUploadAt: props.getProperty('LAST_UPLOAD_AT') || null,
+      lastUploadFilename: props.getProperty('LAST_UPLOAD_FILENAME') || null,
+      fileCount: count
+    }))
     .setMimeType(ContentService.MimeType.JSON);
 }`;

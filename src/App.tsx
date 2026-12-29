@@ -5,6 +5,7 @@ import {
   CloudUpload,
   Download,
   FileText,
+  RefreshCw,
   Settings,
 } from 'lucide-react';
 import {
@@ -24,6 +25,7 @@ import {
 } from './utils/wellness';
 import {
   downloadTextFile,
+  fetchCloudStatusFromGas,
   loadRecords,
   loadSettings,
   saveRecords,
@@ -45,6 +47,7 @@ export default function App() {
   const [previewOpen, setPreviewOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [syncing, setSyncing] = useState(false);
   const [uploadNotice, setUploadNotice] = useState<{ ok: boolean; message: string } | null>(null);
   const [autoBanner, setAutoBanner] = useState<string | null>(null);
   const autoUploadTriggeredRef = useRef(false);
@@ -97,6 +100,7 @@ export default function App() {
       setUploadNotice(null);
       const result = await uploadReportToGas(
         settings.gasWebAppUrl,
+        settings.gasToken,
         weeklyReport.filename,
         weeklyReport.content
       );
@@ -121,6 +125,52 @@ export default function App() {
       }
     },
     [settings, weeklyReport.content, weeklyReport.filename]
+  );
+
+  const handleSyncCloud = useCallback(
+    async (overrideUrl?: string, overrideToken?: string): Promise<{ ok: boolean; message: string }> => {
+      setSyncing(true);
+      const targetUrl = overrideUrl ?? settings.gasWebAppUrl;
+      const targetToken = overrideToken ?? settings.gasToken;
+      const summary = await fetchCloudStatusFromGas(targetUrl, targetToken);
+      setSyncing(false);
+
+      if (!summary.ok) {
+        const err = { ok: false, message: summary.message ?? '拉取雲端狀態失敗。' };
+        setUploadNotice(err);
+        return err;
+      }
+
+      if (summary.lastUploadAt || summary.lastUploadFilename) {
+        setSettings((prev) => {
+          const next: AppSettings = {
+            ...prev,
+            lastUploadAt: summary.lastUploadAt ?? prev.lastUploadAt,
+            lastUploadFilename: summary.lastUploadFilename ?? prev.lastUploadFilename,
+          };
+          saveSettings(next);
+          return next;
+        });
+      }
+
+      if (summary.records && summary.importedCount && summary.importedCount > 0) {
+        setRecords((prev) => {
+          const merged = { ...prev, ...summary.records };
+          saveRecords(merged);
+          return merged;
+        });
+      }
+
+      const parts: string[] = ['已更新雲端狀態'];
+      if (summary.fileCount !== null) parts.push(`週報共 ${summary.fileCount} 份`);
+      if (summary.importedCount && summary.importedCount > 0) {
+        parts.push(`已同步 ${summary.importedCount} 天紀錄`);
+      }
+      const okResult = { ok: true, message: `${parts.join(' · ')}。` };
+      setUploadNotice(okResult);
+      return okResult;
+    },
+    [settings.gasWebAppUrl, settings.gasToken]
   );
 
   // Auto-trigger weekly upload on Sunday or >= 7 days since last upload
@@ -420,6 +470,16 @@ export default function App() {
                     {uploading ? '上傳中……' : '上傳至 Google 雲端硬碟'}
                   </button>
                 </div>
+
+                <button
+                  type="button"
+                  disabled={syncing}
+                  onClick={() => void handleSyncCloud()}
+                  className="btn-bouncy w-full min-h-[42px] px-4 py-2 rounded-2xl bg-[#FAF4EC] border border-[#E5D3BC] hover:bg-[#F2E7D8] text-[#5C4B3B] font-bold text-xs sm:text-sm inline-flex items-center justify-center gap-2 disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-4 h-4 ${syncing ? 'animate-spin' : ''}`} aria-hidden="true" />
+                  {syncing ? '拉取雲端狀態中……' : '拉取雲端狀態／同步紀錄'}
+                </button>
               </div>
 
               {uploadNotice && !previewOpen && (
@@ -465,6 +525,8 @@ export default function App() {
         records={records}
         onImportBackup={handleImportBackup}
         onClearAllRecords={handleClearAllRecords}
+        onSyncCloud={handleSyncCloud}
+        syncing={syncing}
       />
     </div>
   );

@@ -36,6 +36,7 @@ export type RecordsMap = Record<string, DailyEntry>;
 
 export interface AppSettings {
   gasWebAppUrl: string;
+  gasToken: string;
   autoUploadWeekly: boolean;
   lastUploadAt: string | null;
   lastUploadFilename: string | null;
@@ -130,6 +131,7 @@ export const MEDICATION_OPTIONS: Array<{
 
 export const DEFAULT_SETTINGS: AppSettings = {
   gasWebAppUrl: '',
+  gasToken: '',
   autoUploadWeekly: false,
   lastUploadAt: null,
   lastUploadFilename: null,
@@ -576,6 +578,104 @@ export function normalizeEntry(raw: Partial<DailyEntry> & { date: string }): Dai
   };
 }
 
+export function maskGasUrl(url: string): string {
+  const trimmed = url.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    const maskedSegments = segments.map((seg, idx) => {
+      // Mask the long deployment ID inside /macros/s/<ID>/exec
+      if (seg.length > 10 && idx > 0 && segments[idx - 1] === 's') {
+        return `${seg.slice(0, 4)}••••••${seg.slice(-3)}`;
+      }
+      if (seg.length > 16) {
+        return `${seg.slice(0, 4)}••••••${seg.slice(-3)}`;
+      }
+      return seg;
+    });
+    return `${parsed.origin}/${maskedSegments.join('/')}`;
+  } catch {
+    if (trimmed.length <= 12) return '••••••';
+    return `${trimmed.slice(0, 6)}••••••${trimmed.slice(-4)}`;
+  }
+}
+
+export function buildGasGetUrl(
+  baseUrl: string,
+  timestamp: number = Date.now(),
+  token?: string
+): string {
+  const parsed = new URL(baseUrl.trim());
+  parsed.searchParams.set('t', String(timestamp));
+  if (token && token.trim()) {
+    parsed.searchParams.set('token', token.trim());
+  }
+  return parsed.toString();
+}
+
+export interface CloudSyncSummary {
+  ok: boolean;
+  lastUploadAt: string | null;
+  lastUploadFilename: string | null;
+  fileCount: number | null;
+  message?: string;
+  records?: RecordsMap;
+  importedCount?: number;
+}
+
+export function parseCloudSyncResponse(raw: unknown): CloudSyncSummary {
+  if (!raw || typeof raw !== 'object') {
+    return {
+      ok: false,
+      lastUploadAt: null,
+      lastUploadFilename: null,
+      fileCount: null,
+      message: '雲端回傳格式無法辨識。',
+    };
+  }
+  const obj = raw as Record<string, unknown>;
+  if (obj.ok === false) {
+    return {
+      ok: false,
+      lastUploadAt: null,
+      lastUploadFilename: null,
+      fileCount: null,
+      message:
+        typeof obj.error === 'string'
+          ? obj.error
+          : '雲端拒絕存取，請確認同步金鑰或腳本部署權限。',
+    };
+  }
+
+  let records: RecordsMap | undefined;
+  let importedCount = 0;
+  if (obj.records && typeof obj.records === 'object') {
+    const validated = validateBackupPayload({ records: obj.records });
+    if (validated.valid && validated.records) {
+      records = validated.records;
+      importedCount = validated.count ?? 0;
+    }
+  }
+
+  return {
+    ok: true,
+    lastUploadAt:
+      typeof obj.lastUploadAt === 'string' ? obj.lastUploadAt : null,
+    lastUploadFilename:
+      typeof obj.lastUploadFilename === 'string'
+        ? obj.lastUploadFilename
+        : null,
+    fileCount:
+      typeof obj.fileCount === 'number' && Number.isFinite(obj.fileCount)
+        ? obj.fileCount
+        : null,
+    message: typeof obj.message === 'string' ? obj.message : undefined,
+    records,
+    importedCount,
+  };
+}
+
 export function validateBackupPayload(raw: unknown): {
   valid: boolean;
   records?: RecordsMap;
@@ -612,6 +712,7 @@ export function validateBackupPayload(raw: unknown): {
     const s = obj.settings as Record<string, unknown>;
     settings = {
       ...(typeof s.gasWebAppUrl === 'string' ? { gasWebAppUrl: s.gasWebAppUrl } : {}),
+      ...(typeof s.gasToken === 'string' ? { gasToken: s.gasToken } : {}),
       ...(typeof s.autoUploadWeekly === 'boolean'
         ? { autoUploadWeekly: s.autoUploadWeekly }
         : {}),
