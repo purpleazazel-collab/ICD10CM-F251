@@ -160,6 +160,39 @@ export function DailyForm({ entry, onChange }: DailyFormProps) {
           })}
         </div>
 
+        {/* Toggle chip: 頭痛強度影響情緒 */}
+        <div className="mt-3.5 pt-3.5 border-t border-dashed border-[#EADBC8] flex flex-wrap items-center gap-x-3 gap-y-2">
+          <button
+            type="button"
+            aria-pressed={entry.moodHeadacheImpact}
+            data-testid="toggle-mood-headache-impact"
+            onClick={() =>
+              onChange({
+                ...entry,
+                moodHeadacheImpact: !entry.moodHeadacheImpact,
+              })
+            }
+            className={`btn-bouncy min-h-[40px] px-3.5 py-1.5 rounded-full border-2 text-sm font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
+              entry.moodHeadacheImpact
+                ? 'bg-[#FFE2C7] border-[#E89652] text-[#8E430F] shadow-[0_2px_0_rgba(142,67,15,0.2)]'
+                : 'bg-[#FAF4EC] border-[#E5D3BC] text-[#5C4B3B] hover:border-[#D4BE9F]'
+            }`}
+          >
+            {entry.moodHeadacheImpact ? (
+              <Check className="w-4 h-4 shrink-0" aria-hidden="true" />
+            ) : (
+              <span
+                className="w-2.5 h-2.5 rounded-full bg-[#D9B99B] shrink-0"
+                aria-hidden="true"
+              />
+            )}
+            <span>頭痛強度影響情緒</span>
+          </button>
+          <p className="text-xs text-[#7E6B58] leading-relaxed">
+            偏頭痛／頭痛加劇可能放大情緒波動與幻聽
+          </p>
+        </div>
+
         {/* Gentle crisis care reminder card */}
         {entry.mood === 'crisis' && (
           <div

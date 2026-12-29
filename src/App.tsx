@@ -23,8 +23,11 @@ import {
   getLocalDateString,
   getSundayKey,
   getWeekdayLabel,
+  isEntryBlank,
   maybeAutoUploadWeeklyReport,
   mergeRecordsByDate,
+  normalizeDateKey,
+  normalizeEntry,
   shiftDateString,
   upsertSingleRecord,
   validateCloudDownloadRecords,
@@ -74,13 +77,19 @@ export default function App() {
   const [autoBanner, setAutoBanner] = useState<string | null>(null);
   const [dirtyDates, setDirtyDates] = useState<Record<string, true>>({});
   const [overwriteTarget, setOverwriteTarget] = useState<DailyEntry | null>(null);
+  const [formRevision, setFormRevision] = useState(0);
   const autoUploadTriggeredRef = useRef(false);
   const recordsRef = useRef<RecordsMap>(records);
   recordsRef.current = records;
 
+  const normalizedSelectedDate = useMemo(
+    () => normalizeDateKey(selectedDate) || todayStr,
+    [selectedDate, todayStr]
+  );
+
   const currentEntry: DailyEntry = useMemo(
-    () => records[selectedDate] ?? createEmptyEntry(selectedDate),
-    [records, selectedDate]
+    () => records[normalizedSelectedDate] ?? createEmptyEntry(normalizedSelectedDate),
+    [records, normalizedSelectedDate]
   );
 
   const checkCount = useMemo(() => calculateCheckCount(currentEntry), [currentEntry]);
@@ -101,16 +110,20 @@ export default function App() {
   // Persist records changes and track edited date for dynamic single-date upload prompts
   const handleEntryChange = useCallback(
     (next: DailyEntry) => {
+      const targetKey = normalizeDateKey(next.date);
+      if (!targetKey) return;
       const stamped: DailyEntry = {
         ...next,
+        date: targetKey,
         updatedAt: new Date().toISOString(),
       };
       setRecords((prev) => {
-        const updated = { ...prev, [stamped.date]: stamped };
+        const updated = { ...prev, [targetKey]: stamped };
+        recordsRef.current = updated;
         saveRecords(updated);
         return updated;
       });
-      setDirtyDates((prev) => ({ ...prev, [stamped.date]: true }));
+      setDirtyDates((prev) => ({ ...prev, [targetKey]: true }));
       setSaveHint('已自動儲存於本機');
     },
     []
@@ -179,8 +192,10 @@ export default function App() {
         return err;
       }
 
+      recordsRef.current = checked.merged;
       setRecords(checked.merged);
       saveRecords(checked.merged);
+      setFormRevision((r) => r + 1);
 
       const syncedAt =
         pullRes.updatedAt && Number.isFinite(Date.parse(pullRes.updatedAt))
@@ -261,8 +276,10 @@ export default function App() {
         res.records && Object.keys(res.records).length > 0
           ? mergeRecordsByDate(payloadToPush, res.records).merged
           : payloadToPush;
+      recordsRef.current = merged;
       setRecords(merged);
       saveRecords(merged);
+      setFormRevision((r) => r + 1);
       setDirtyDates({});
 
       const syncedAt =
@@ -291,8 +308,27 @@ export default function App() {
   // Single-date merge upload helper (pre-reads ?action=get_records&t=... then updates only this YYYY-MM-DD)
   const handleUpsertSingleDate = useCallback(
     async (targetEntry: DailyEntry, overwrite: boolean): Promise<{ ok: boolean; message: string }> => {
+      const targetKey = normalizeDateKey(targetEntry.date);
+      if (!targetKey) {
+        const badDate = { ok: false, message: '日期格式不正確（需為 YYYY-MM-DD），已中止上傳。' };
+        setSyncBanner(badDate);
+        return badDate;
+      }
+
+      // 空值防呆：禁止用完全空白的表單覆蓋原本已有內容的紀錄
+      const existingLocal = recordsRef.current[targetKey];
+      if (isEntryBlank(targetEntry) && existingLocal && !isEntryBlank(existingLocal)) {
+        const blocked = {
+          ok: false,
+          message: `目前 ${targetKey} 表單的勾選與備註皆為空白，為防止洗白原本紀錄已攔截覆蓋上傳。`,
+        };
+        setSyncBanner(blocked);
+        return blocked;
+      }
+
       const stamped: DailyEntry = {
         ...targetEntry,
+        date: targetKey,
         updatedAt: new Date().toISOString(),
       };
 
@@ -311,6 +347,19 @@ export default function App() {
         };
         setSyncBanner(err);
         return err;
+      }
+
+      // 若雲端原本已有該日非空內容，且送出的表單卻是空的，也攔截防止洗白雲端
+      const existingRemote = preRead.records?.[targetKey];
+      if (isEntryBlank(stamped) && existingRemote && !isEntryBlank(existingRemote)) {
+        setSyncing(false);
+        setSyncStatus('offline');
+        const blocked = {
+          ok: false,
+          message: `雲端 ${targetKey} 已有紀錄內容，但目前表單為空白，已攔截覆蓋上傳以防資料遺失。`,
+        };
+        setSyncBanner(blocked);
+        return blocked;
       }
 
       const res = await pushSingleRecordToGas(
@@ -342,22 +391,30 @@ export default function App() {
         return infoResult;
       }
 
-      setRecords((prev) => {
-        const withRemote =
-          preRead.records && Object.keys(preRead.records).length > 0
-            ? mergeRecordsByDate(prev, preRead.records).merged
-            : prev;
-        const nextLocal = upsertSingleRecord(withRemote, stamped);
-        const merged =
-          res.records && Object.keys(res.records).length > 0
-            ? mergeRecordsByDate(nextLocal, res.records).merged
-            : nextLocal;
-        saveRecords(merged);
-        return merged;
-      });
+      // 同步用 GAS 回傳的 json.records[targetDate]（或合併後最新 records）更新 localStorage 與 state
+      const withRemote =
+        preRead.records && Object.keys(preRead.records).length > 0
+          ? mergeRecordsByDate(recordsRef.current, preRead.records).merged
+          : recordsRef.current;
+      let nextRecords: RecordsMap = upsertSingleRecord(withRemote, stamped);
+      if (res.records && Object.keys(res.records).length > 0) {
+        nextRecords = mergeRecordsByDate(nextRecords, res.records).merged;
+        const serverTarget = res.records[targetKey];
+        if (serverTarget && !isEntryBlank(serverTarget)) {
+          nextRecords[targetKey] = normalizeEntry({ ...serverTarget, date: targetKey });
+        } else if (!isEntryBlank(stamped)) {
+          // 防呆：若伺服器回傳該日異常為空，仍保留剛剛實際上傳的非空 stamped
+          nextRecords[targetKey] = normalizeEntry({ ...stamped, date: targetKey });
+        }
+      }
+
+      recordsRef.current = nextRecords;
+      saveRecords(nextRecords);
+      setRecords(nextRecords);
+      setFormRevision((r) => r + 1);
       setDirtyDates((prev) => {
         const copy = { ...prev };
-        delete copy[stamped.date];
+        delete copy[targetKey];
         return copy;
       });
 
@@ -377,8 +434,8 @@ export default function App() {
         message:
           res.message ??
           (overwrite
-            ? `已覆蓋雲端 ${stamped.date} 的紀錄，其他日期皆完整保留。`
-            : `已僅上傳當日（${stamped.date}）內容至雲端合併！`),
+            ? `已覆蓋雲端 ${targetKey} 的紀錄，其他日期皆完整保留並已重新載入畫面。`
+            : `已僅上傳當日（${targetKey}）內容至雲端合併並已重新載入畫面！`),
       };
       setSyncBanner(okResult);
       return okResult;
@@ -770,7 +827,11 @@ export default function App() {
         {/* Main 2-column desktop layout */}
         <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.15fr)_minmax(420px,0.95fr)] gap-5 items-start">
           {/* Left column: Daily Check-in Form */}
-          <DailyForm entry={currentEntry} onChange={handleEntryChange} />
+          <DailyForm
+            key={`${normalizedSelectedDate}-${formRevision}`}
+            entry={currentEntry}
+            onChange={handleEntryChange}
+          />
 
           {/* Right column: Trend Chart & Weekly Markdown Report */}
           <div className="min-w-0 space-y-5 lg:sticky lg:top-[102px]">

@@ -16,10 +16,12 @@ import {
   formatResponseSnippet,
   getLightInfo,
   getSundayKey,
+  isEntryBlank,
   isPlaceholderGasUrl,
   maskGasUrl,
   maybeAutoUploadWeeklyReport,
   mergeRecordsByDate,
+  normalizeDateKey,
   normalizeEntry,
   parseCloudSyncResponse,
   parseRecordsSyncResponse,
@@ -686,6 +688,41 @@ test('resolveEffectiveGasUrl falls back to default URL and ignores placeholder s
   assert.equal(resolveEffectiveGasUrl('', placeholder), '');
   assert.equal(resolveEffectiveGasUrl('', validDefault), validDefault);
   assert.equal(resolveEffectiveGasUrl(custom, validDefault), custom);
+});
+
+test('normalizeDateKey trims/normalizes YYYY-MM-DD and isEntryBlank detects empty forms accurately', () => {
+  assert.equal(normalizeDateKey(' 2026-12-29 '), '2026-12-29');
+  assert.equal(normalizeDateKey('2026/12/9'), '2026-12-09');
+  assert.equal(normalizeDateKey('2026-12-29T10:00:00Z'), '2026-12-29');
+  assert.equal(normalizeDateKey('invalid'), '');
+
+  const blank = createEmptyEntry('2026-12-29');
+  assert.equal(isEntryBlank(blank), true);
+
+  const withHeadache = { ...blank, moodHeadacheImpact: true };
+  assert.equal(isEntryBlank(withHeadache), false);
+
+  const withNote = { ...blank, notes: '有點累' };
+  assert.equal(isEntryBlank(withNote), false);
+});
+
+test('normalizeEntry preserves legacy compatibility for moodHeadacheImpact and includes it in summary/report', () => {
+  const legacy = normalizeEntry({
+    date: '2026-12-24',
+    mood: 'low',
+  });
+  assert.equal(legacy.moodHeadacheImpact, false);
+
+  const active = normalizeEntry({
+    date: '2026-12-29',
+    mood: 'low',
+    moodHeadacheImpact: true,
+  });
+  assert.equal(active.moodHeadacheImpact, true);
+  assert.match(summarizeEntryBrief(active), /頭痛影響情緒/);
+
+  const report = buildWeeklyReport({ '2026-12-29': active }, '2026-12-29');
+  assert.match(report.content, /頭痛強度影響情緒/);
 });
 
 

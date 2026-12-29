@@ -16,6 +16,7 @@ import {
   getLocalDateString,
   isPlaceholderGasUrl,
   isValidEntry,
+  normalizeDateKey,
   normalizeEntry,
   parseCloudSyncResponse,
   parseRecordsSyncResponse,
@@ -38,8 +39,9 @@ export function loadRecords(): RecordsMap {
       const parsed = JSON.parse(raw) as Record<string, unknown>;
       const valid: RecordsMap = {};
       for (const [k, v] of Object.entries(parsed)) {
-        if (/^\d{4}-\d{2}-\d{2}$/.test(k) && isValidEntry(v)) {
-          valid[k] = normalizeEntry({ ...v, date: k });
+        const key = normalizeDateKey(k);
+        if (key && isValidEntry(v)) {
+          valid[key] = normalizeEntry({ ...v, date: key });
         }
       }
       return valid;
@@ -314,7 +316,8 @@ export async function pushSingleRecordToGas(
   overwrite = false,
   existingCloudRecords: RecordsMap = {}
 ): Promise<RecordsSyncApiResponse> {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(entry.date)) {
+  const targetKey = normalizeDateKey(entry.date);
+  if (!targetKey) {
     return { ok: false, message: '日期格式不正確，無法上傳單筆紀錄。' };
   }
 
@@ -323,16 +326,25 @@ export async function pushSingleRecordToGas(
     return { ok: false, message: check.message };
   }
 
+  const normalizedExisting: RecordsMap = {};
+  for (const [k, v] of Object.entries(existingCloudRecords)) {
+    const nk = normalizeDateKey(k);
+    if (nk && v && typeof v === 'object' && !Array.isArray(v)) {
+      normalizedExisting[nk] = normalizeEntry({ ...v, date: nk });
+    }
+  }
+
+  const normalizedEntry = normalizeEntry({ ...entry, date: targetKey });
   const mergedRecords: RecordsMap = {
-    ...existingCloudRecords,
-    [entry.date]: entry,
+    ...normalizedExisting,
+    [targetKey]: normalizedEntry,
   };
 
   const trimmedToken = token.trim();
   const payload = JSON.stringify({
     action: 'sync_records',
     records: mergedRecords,
-    date: entry.date,
+    date: targetKey,
     overwrite,
     ...(trimmedToken ? { token: trimmedToken } : {}),
   });

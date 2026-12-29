@@ -20,6 +20,7 @@ export interface BehaviorItem {
 export interface DailyEntry {
   date: string; // YYYY-MM-DD
   mood: MoodType;
+  moodHeadacheImpact: boolean; // Toggle: 頭痛強度影響情緒
   moodTrigger: string; // Shown when mood === 'crisis'
   behaviors: Record<BehaviorKey, BehaviorItem>;
   sleep: {
@@ -154,6 +155,17 @@ export const DEFAULT_SETTINGS: AppSettings = {
 export const AUTO_UPLOAD_COOLDOWN_MS = 30 * 60 * 1000;
 export const LEGACY_UPDATED_AT = '1970-01-01T00:00:00.000Z';
 
+export function normalizeDateKey(raw: string): string {
+  const cleaned = raw.trim().replaceAll('/', '-');
+  const match = cleaned.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (!match) return '';
+  const year = match[1];
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return '';
+  return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
 export function getLocalDateString(date: Date = new Date()): string {
   const y = date.getFullYear();
   const m = String(date.getMonth() + 1).padStart(2, '0');
@@ -162,7 +174,8 @@ export function getLocalDateString(date: Date = new Date()): string {
 }
 
 export function parseLocalDate(dateStr: string): Date {
-  const [y, m, d] = dateStr.split('-').map(Number);
+  const normalized = normalizeDateKey(dateStr) || getLocalDateString();
+  const [y, m, d] = normalized.split('-').map(Number);
   return new Date(y, (m || 1) - 1, d || 1, 12, 0, 0, 0);
 }
 
@@ -202,9 +215,11 @@ export function getWeekdayLabel(dateStr: string): string {
 }
 
 export function createEmptyEntry(date: string): DailyEntry {
+  const normalizedDate = normalizeDateKey(date) || date.trim();
   return {
-    date,
+    date: normalizedDate,
     mood: 'normal',
+    moodHeadacheImpact: false,
     moodTrigger: '',
     behaviors: {
       fear: { checked: false, note: '' },
@@ -227,6 +242,31 @@ export function createEmptyEntry(date: string): DailyEntry {
     notes: '',
     updatedAt: '',
   };
+}
+
+export function isEntryBlank(entry: DailyEntry | undefined): boolean {
+  if (!entry) return true;
+  if (entry.mood !== 'normal') return false;
+  if (entry.moodHeadacheImpact) return false;
+  if (entry.moodTrigger.trim()) return false;
+  if (entry.exercised) return false;
+  if (entry.medication !== 'unset') return false;
+  if (entry.notes.trim()) return false;
+  if (!entry.sleep.normal) return false;
+  if (
+    entry.sleep.issues.earlyWake ||
+    entry.sleep.issues.insomnia ||
+    entry.sleep.issues.interrupted
+  ) {
+    return false;
+  }
+  for (const opt of BEHAVIOR_OPTIONS) {
+    const item = entry.behaviors[opt.key];
+    if (item?.checked || item?.note?.trim() || item?.amount?.trim()) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function appendQuickTag(currentNote: string, tag: string): string {
@@ -423,7 +463,10 @@ export function summarizeEntryBrief(entry: DailyEntry | undefined): string {
   const countText = entry.exercised
     ? `${light.shortLabel}（${count} 勾，含運動 -1 抵消）`
     : `${light.shortLabel}（${count} 勾）`;
-  const parts = [countText, `情緒：${getMoodLabel(entry.mood)}`];
+  const moodSummary = entry.moodHeadacheImpact
+    ? `${getMoodLabel(entry.mood)}（頭痛影響情緒）`
+    : getMoodLabel(entry.mood);
+  const parts = [countText, `情緒：${moodSummary}`];
   if (behaviorCount > 0) parts.push(`行為：${behaviorCount} 項`);
   if (!entry.sleep.normal) {
     const issues = SLEEP_ISSUE_OPTIONS.filter((o) => entry.sleep.issues[o.key]).map(
@@ -484,9 +527,14 @@ export function buildWeeklyReport(
         sleepCount += 1;
       }
 
+      const moodDetails: string[] = [];
+      if (entry.moodHeadacheImpact) moodDetails.push('頭痛強度影響情緒');
+      if (entry.mood === 'crisis' && entry.moodTrigger.trim()) {
+        moodDetails.push(`觸發：${entry.moodTrigger.trim()}`);
+      }
       const moodText =
-        entry.mood === 'crisis' && entry.moodTrigger.trim()
-          ? `${getMoodLabel(entry.mood)}（觸發：${entry.moodTrigger.trim()}）`
+        moodDetails.length > 0
+          ? `${getMoodLabel(entry.mood)}（${moodDetails.join('，')}）`
           : getMoodLabel(entry.mood);
 
       const checkCell = entry.exercised ? `${checks}（含運動 -1 抵消）` : String(checks);
@@ -735,9 +783,10 @@ export function normalizeEntry(raw: Partial<DailyEntry> & { date: string }): Dai
   const hasAnyIssue = issues.earlyWake || issues.insomnia || issues.interrupted;
 
   return {
-    date: raw.date,
+    date: normalizeDateKey(raw.date) || raw.date.trim(),
     mood:
       raw.mood === 'low' || raw.mood === 'crisis' ? raw.mood : 'normal',
+    moodHeadacheImpact: Boolean(raw.moodHeadacheImpact),
     moodTrigger: typeof raw.moodTrigger === 'string' ? raw.moodTrigger : '',
     behaviors,
     sleep: {
@@ -838,19 +887,19 @@ export function mergeRecordsByDate(
   localRecords: RecordsMap,
   remoteRecords: RecordsMap
 ): MergeResult {
+  const normLocal = normalizeRecordsMap(localRecords);
+  const normRemote = normalizeRecordsMap(remoteRecords);
   const allKeys = new Set([
-    ...Object.keys(localRecords),
-    ...Object.keys(remoteRecords),
+    ...Object.keys(normLocal),
+    ...Object.keys(normRemote),
   ]);
   const merged: RecordsMap = {};
   const remoteUpdatedKeys: string[] = [];
   const localNewerKeys: string[] = [];
 
   for (const key of allKeys) {
-    const localRaw = localRecords[key];
-    const remoteRaw = remoteRecords[key];
-    const localEntry = localRaw ? normalizeEntry({ ...localRaw, date: key }) : undefined;
-    const remoteEntry = remoteRaw ? normalizeEntry({ ...remoteRaw, date: key }) : undefined;
+    const localEntry = normLocal[key];
+    const remoteEntry = normRemote[key];
 
     if (localEntry && !remoteEntry) {
       merged[key] = localEntry;
@@ -894,15 +943,16 @@ export function normalizeRecordsMap(raw: unknown): RecordsMap {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const valid: RecordsMap = {};
   for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    const normalizedKey = normalizeDateKey(key);
     if (
-      /^\d{4}-\d{2}-\d{2}$/.test(key) &&
+      normalizedKey &&
       val &&
       typeof val === 'object' &&
       !Array.isArray(val)
     ) {
-      valid[key] = normalizeEntry({
+      valid[normalizedKey] = normalizeEntry({
         ...(val as Partial<DailyEntry>),
-        date: key,
+        date: normalizedKey,
       });
     }
   }
@@ -925,7 +975,7 @@ export function resolveEffectiveGasUrl(customUrl: string, defaultUrl: string): s
 export function canUploadRecords(
   records: RecordsMap
 ): { ok: true; count: number } | { ok: false; count: 0; message: string } {
-  const count = Object.keys(records).filter((k) => /^\d{4}-\d{2}-\d{2}$/.test(k)).length;
+  const count = Object.keys(records).filter((k) => Boolean(normalizeDateKey(k))).length;
   if (count === 0) {
     return { ok: false, count: 0, message: '目前無任何資料可上傳' };
   }
@@ -936,10 +986,11 @@ export function upsertSingleRecord(
   existing: RecordsMap,
   entry: DailyEntry
 ): RecordsMap {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(entry.date)) return existing;
+  const normalizedKey = normalizeDateKey(entry.date);
+  if (!normalizedKey) return existing;
   return {
     ...existing,
-    [entry.date]: normalizeEntry({ ...entry, date: entry.date }),
+    [normalizedKey]: normalizeEntry({ ...entry, date: normalizedKey }),
   };
 }
 
