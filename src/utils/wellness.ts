@@ -41,6 +41,9 @@ export interface AppSettings {
   lastUploadAt: string | null;
   lastUploadFilename: string | null;
   lastUploadDateKey: string | null; // YYYY-MM-DD when last uploaded
+  lastSuccessPeriodKey: string | null; // Sunday YYYY-MM-DD (Asia/Taipei)
+  pendingPeriodKey: string | null; // Failed or missed Sunday YYYY-MM-DD awaiting retry
+  lastFailAt: number | null; // Epoch ms of last failed auto-upload
 }
 
 export type LightLevel = 'calm' | 'green' | 'orange' | 'red';
@@ -136,7 +139,12 @@ export const DEFAULT_SETTINGS: AppSettings = {
   lastUploadAt: null,
   lastUploadFilename: null,
   lastUploadDateKey: null,
+  lastSuccessPeriodKey: null,
+  pendingPeriodKey: null,
+  lastFailAt: null,
 };
+
+export const AUTO_UPLOAD_COOLDOWN_MS = 30 * 60 * 1000;
 
 export function getLocalDateString(date: Date = new Date()): string {
   const y = date.getFullYear();
@@ -488,31 +496,153 @@ export function buildWeeklyReport(
   };
 }
 
+export function getSundayKey(date: Date = new Date()): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Taipei',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date);
+  const map: Record<string, string> = {};
+  for (const part of parts) {
+    if (part.type !== 'literal') map[part.type] = part.value;
+  }
+  const year = Number(map.year);
+  const month = Number(map.month);
+  const dayNum = Number(map.day);
+
+  // Use UTC midnight of the Asia/Taipei calendar date so getUTCDay() and toISOString()
+  // never shift backward by one day due to the +08:00 offset.
+  const base = new Date(Date.UTC(year, month - 1, dayNum));
+  const diffToSunday = base.getUTCDay(); // 0 = Sun, 1 = Mon, ...
+  const sunday = new Date(base.getTime() - diffToSunday * 86400000);
+  return sunday.toISOString().slice(0, 10);
+}
+
+export interface AutoUploadOutcome<TReport = { filename: string; content: string }> {
+  attempted: boolean;
+  succeeded: boolean;
+  targetKey: string | null;
+  report: TReport | null;
+  message?: string;
+  nextSettings: AppSettings;
+}
+
+export async function maybeAutoUploadWeeklyReport<
+  TReport extends { filename: string; content: string },
+>(
+  state: AppSettings,
+  buildReport: (targetKey: string) => TReport,
+  uploadToGas: (report: TReport) => Promise<{ ok: boolean; message?: string }>,
+  options?: {
+    now?: Date;
+    onPendingChange?: (next: AppSettings) => void;
+  }
+): Promise<AutoUploadOutcome<TReport>> {
+  if (!state.autoUploadWeekly || !state.gasWebAppUrl.trim()) {
+    return {
+      attempted: false,
+      succeeded: false,
+      targetKey: null,
+      report: null,
+      nextSettings: state,
+    };
+  }
+
+  const nowDate = options?.now ?? new Date();
+  const nowMs = nowDate.getTime();
+  const currentSundayKey = getSundayKey(nowDate);
+  const inCooldown =
+    state.lastFailAt !== null &&
+    Number.isFinite(state.lastFailAt) &&
+    nowMs - state.lastFailAt < AUTO_UPLOAD_COOLDOWN_MS;
+
+  // 1. Prioritize retrying the previously failed or missed Sunday period
+  const targetKey =
+    state.pendingPeriodKey ||
+    (state.lastSuccessPeriodKey !== currentSundayKey ? currentSundayKey : null);
+
+  if (!targetKey || inCooldown) {
+    return {
+      attempted: false,
+      succeeded: false,
+      targetKey,
+      report: null,
+      nextSettings: state,
+    };
+  }
+
+  const report = buildReport(targetKey);
+  const pendingState: AppSettings = {
+    ...state,
+    pendingPeriodKey: targetKey,
+  };
+  options?.onPendingChange?.(pendingState);
+
+  try {
+    const result = await uploadToGas(report);
+    if (result.ok) {
+      const nextSettings: AppSettings = {
+        ...pendingState,
+        lastSuccessPeriodKey: targetKey,
+        pendingPeriodKey: null,
+        lastFailAt: null,
+        lastUploadAt: new Date(nowMs).toISOString(),
+        lastUploadFilename: report.filename,
+        lastUploadDateKey: getLocalDateString(nowDate),
+      };
+      return {
+        attempted: true,
+        succeeded: true,
+        targetKey,
+        report,
+        message: result.message,
+        nextSettings,
+      };
+    }
+
+    return {
+      attempted: true,
+      succeeded: false,
+      targetKey,
+      report,
+      message: result.message,
+      nextSettings: {
+        ...pendingState,
+        lastFailAt: nowMs,
+      },
+    };
+  } catch (err) {
+    return {
+      attempted: true,
+      succeeded: false,
+      targetKey,
+      report,
+      message: err instanceof Error ? err.message : '自動上傳失敗，將於稍後重試。',
+      nextSettings: {
+        ...pendingState,
+        lastFailAt: nowMs,
+      },
+    };
+  }
+}
+
 export function shouldAutoUploadWeekly(
   settings: AppSettings,
   now: Date = new Date()
 ): boolean {
-  if (!settings.autoUploadWeekly) return false;
-  if (!settings.gasWebAppUrl.trim()) return false;
-
-  const todayKey = getLocalDateString(now);
-  if (settings.lastUploadDateKey === todayKey) return false;
-
-  // Never uploaded before: trigger on Sunday or immediately when enabled
-  if (!settings.lastUploadAt) {
-    return true;
-  }
-
-  const lastUpload = new Date(settings.lastUploadAt);
-  if (Number.isNaN(lastUpload.getTime())) {
-    return true;
-  }
-
-  const isSunday = now.getDay() === 0;
-  const elapsedMs = now.getTime() - lastUpload.getTime();
-  const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
-
-  return isSunday || elapsedMs >= sevenDaysMs;
+  if (!settings.autoUploadWeekly || !settings.gasWebAppUrl.trim()) return false;
+  const nowMs = now.getTime();
+  const inCooldown =
+    settings.lastFailAt !== null &&
+    Number.isFinite(settings.lastFailAt) &&
+    nowMs - settings.lastFailAt < AUTO_UPLOAD_COOLDOWN_MS;
+  if (inCooldown) return false;
+  const currentSundayKey = getSundayKey(now);
+  return Boolean(
+    settings.pendingPeriodKey ||
+      settings.lastSuccessPeriodKey !== currentSundayKey
+  );
 }
 
 export function isValidEntry(value: unknown): value is DailyEntry {
@@ -724,6 +854,15 @@ export function validateBackupPayload(raw: unknown): {
         : {}),
       ...(typeof s.lastUploadDateKey === 'string' || s.lastUploadDateKey === null
         ? { lastUploadDateKey: s.lastUploadDateKey as string | null }
+        : {}),
+      ...(typeof s.lastSuccessPeriodKey === 'string' || s.lastSuccessPeriodKey === null
+        ? { lastSuccessPeriodKey: s.lastSuccessPeriodKey as string | null }
+        : {}),
+      ...(typeof s.pendingPeriodKey === 'string' || s.pendingPeriodKey === null
+        ? { pendingPeriodKey: s.pendingPeriodKey as string | null }
+        : {}),
+      ...(typeof s.lastFailAt === 'number' || s.lastFailAt === null
+        ? { lastFailAt: s.lastFailAt as number | null }
         : {}),
     };
   }

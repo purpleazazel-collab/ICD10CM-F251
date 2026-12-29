@@ -1,13 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  AUTO_UPLOAD_COOLDOWN_MS,
+  DEFAULT_SETTINGS,
   buildGasGetUrl,
   buildWeeklyReport,
   calculateCheckCount,
   createEmptyEntry,
   createSeedRecords,
   getLightInfo,
+  getSundayKey,
   maskGasUrl,
+  maybeAutoUploadWeeklyReport,
   parseCloudSyncResponse,
   setSleepNormal,
   shouldAutoUploadWeekly,
@@ -92,21 +96,35 @@ test('buildWeeklyReport generates exact filename, stats, and escaped Markdown ta
   assert.match(report.content, /記得告訴醫生｜頭暈/);
 });
 
-test('shouldAutoUploadWeekly checks toggle, URL, Sunday, and 7-day cadence', () => {
-  const sunday = new Date(2026, 11, 27, 10, 0, 0); // Sunday
-  const tuesday = new Date(2026, 11, 29, 10, 0, 0); // Tuesday
+test('getSundayKey uses exact Asia/Taipei calendar Sunday date without UTC off-by-one shift', () => {
+  // 2026-12-27 00:30+08:00 (Sunday in Taipei, 2026-12-26T16:30Z Saturday in UTC)
+  const taipeiSundayEarly = new Date('2026-12-26T16:30:00.000Z');
+  assert.equal(getSundayKey(taipeiSundayEarly), '2026-12-27');
+
+  // 2026-12-28 00:30+08:00 (Monday in Taipei, 2026-12-27T16:30Z Sunday in UTC)
+  const taipeiMondayEarly = new Date('2026-12-27T16:30:00.000Z');
+  assert.equal(getSundayKey(taipeiMondayEarly), '2026-12-27');
+
+  // 2026-12-29 22:00+08:00 (Tuesday in Taipei)
+  const taipeiTuesday = new Date('2026-12-29T14:00:00.000Z');
+  assert.equal(getSundayKey(taipeiTuesday), '2026-12-27');
+
+  // 2026-12-26 23:59+08:00 (Saturday in Taipei -> previous Sunday 2026-12-20)
+  const taipeiSaturdayLate = new Date('2026-12-26T15:59:00.000Z');
+  assert.equal(getSundayKey(taipeiSaturdayLate), '2026-12-20');
+});
+
+test('shouldAutoUploadWeekly checks toggle, URL, Sunday key, pending period, and 30-min cooldown', () => {
+  const tuesday = new Date('2026-12-29T10:00:00+08:00'); // Sunday key = 2026-12-27
 
   assert.equal(
     shouldAutoUploadWeekly(
       {
+        ...DEFAULT_SETTINGS,
         gasWebAppUrl: 'https://script.google.com/macros/s/abc/exec',
-        gasToken: '',
         autoUploadWeekly: false,
-        lastUploadAt: null,
-        lastUploadFilename: null,
-        lastUploadDateKey: null,
       },
-      sunday
+      tuesday
     ),
     false
   );
@@ -114,81 +132,127 @@ test('shouldAutoUploadWeekly checks toggle, URL, Sunday, and 7-day cadence', () 
   assert.equal(
     shouldAutoUploadWeekly(
       {
+        ...DEFAULT_SETTINGS,
         gasWebAppUrl: '',
-        gasToken: '',
         autoUploadWeekly: true,
-        lastUploadAt: null,
-        lastUploadFilename: null,
-        lastUploadDateKey: null,
       },
-      sunday
+      tuesday
     ),
     false
   );
 
-  // Sunday and not uploaded today -> true
+  // Already uploaded current Sunday key -> false
   assert.equal(
     shouldAutoUploadWeekly(
       {
+        ...DEFAULT_SETTINGS,
         gasWebAppUrl: 'https://script.google.com/macros/s/abc/exec',
-        gasToken: '',
         autoUploadWeekly: true,
-        lastUploadAt: new Date(2026, 11, 25, 10, 0, 0).toISOString(),
-        lastUploadFilename: 'a.md',
-        lastUploadDateKey: '2026-12-25',
+        lastSuccessPeriodKey: '2026-12-27',
       },
-      sunday
-    ),
-    true
-  );
-
-  // Already uploaded today -> false
-  assert.equal(
-    shouldAutoUploadWeekly(
-      {
-        gasWebAppUrl: 'https://script.google.com/macros/s/abc/exec',
-        gasToken: '',
-        autoUploadWeekly: true,
-        lastUploadAt: sunday.toISOString(),
-        lastUploadFilename: 'a.md',
-        lastUploadDateKey: '2026-12-27',
-      },
-      sunday
+      tuesday
     ),
     false
   );
 
-  // Weekday and 8 days elapsed -> true
+  // Missed current Sunday key -> true
   assert.equal(
     shouldAutoUploadWeekly(
       {
+        ...DEFAULT_SETTINGS,
         gasWebAppUrl: 'https://script.google.com/macros/s/abc/exec',
-        gasToken: '',
         autoUploadWeekly: true,
-        lastUploadAt: new Date(2026, 11, 20, 10, 0, 0).toISOString(),
-        lastUploadFilename: 'a.md',
-        lastUploadDateKey: '2026-12-20',
+        lastSuccessPeriodKey: '2026-12-20',
       },
       tuesday
     ),
     true
   );
 
-  // Weekday and only 2 days elapsed -> false
+  // In 30-min cooldown -> false
   assert.equal(
     shouldAutoUploadWeekly(
       {
+        ...DEFAULT_SETTINGS,
         gasWebAppUrl: 'https://script.google.com/macros/s/abc/exec',
-        gasToken: '',
         autoUploadWeekly: true,
-        lastUploadAt: new Date(2026, 11, 27, 10, 0, 0).toISOString(),
-        lastUploadFilename: 'a.md',
-        lastUploadDateKey: '2026-12-27',
+        pendingPeriodKey: '2026-12-20',
+        lastFailAt: tuesday.getTime() - 10 * 60 * 1000,
       },
       tuesday
     ),
     false
   );
+
+  // Cooldown expired -> true
+  assert.equal(
+    shouldAutoUploadWeekly(
+      {
+        ...DEFAULT_SETTINGS,
+        gasWebAppUrl: 'https://script.google.com/macros/s/abc/exec',
+        autoUploadWeekly: true,
+        pendingPeriodKey: '2026-12-20',
+        lastFailAt: tuesday.getTime() - AUTO_UPLOAD_COOLDOWN_MS - 1,
+      },
+      tuesday
+    ),
+    true
+  );
+});
+
+test('maybeAutoUploadWeeklyReport prioritizes pending retry, records cooldown on failure, and clears on success', async () => {
+  const now = new Date('2026-12-29T10:00:00+08:00');
+  const seenKeys: string[] = [];
+
+  // 1. Failure keeps pendingPeriodKey and sets lastFailAt
+  const failed = await maybeAutoUploadWeeklyReport(
+    {
+      ...DEFAULT_SETTINGS,
+      gasWebAppUrl: 'https://script.google.com/macros/s/abc/exec',
+      autoUploadWeekly: true,
+      pendingPeriodKey: '2026-12-20',
+    },
+    (key) => {
+      seenKeys.push(key);
+      return { filename: `身心紀錄週報_${key}.md`, content: '# test' };
+    },
+    async () => {
+      throw new Error('network down');
+    },
+    { now }
+  );
+
+  assert.equal(failed.attempted, true);
+  assert.equal(failed.succeeded, false);
+  assert.equal(failed.targetKey, '2026-12-20');
+  assert.equal(failed.nextSettings.pendingPeriodKey, '2026-12-20');
+  assert.equal(failed.nextSettings.lastFailAt, now.getTime());
+  assert.deepEqual(seenKeys, ['2026-12-20']);
+
+  // 2. Retry within 30 minutes is skipped by cooldown
+  const skipped = await maybeAutoUploadWeeklyReport(
+    failed.nextSettings,
+    (key) => ({ filename: `身心紀錄週報_${key}.md`, content: '# test' }),
+    async () => ({ ok: true }),
+    { now: new Date(now.getTime() + 5 * 60 * 1000) }
+  );
+  assert.equal(skipped.attempted, false);
+
+  // 3. Retry after cooldown succeeds and clears pendingPeriodKey & lastFailAt
+  const later = new Date(now.getTime() + AUTO_UPLOAD_COOLDOWN_MS + 1000);
+  const succeeded = await maybeAutoUploadWeeklyReport(
+    failed.nextSettings,
+    (key) => ({ filename: `身心紀錄週報_${key}.md`, content: '# test' }),
+    async () => ({ ok: true }),
+    { now: later }
+  );
+  assert.equal(succeeded.attempted, true);
+  assert.equal(succeeded.succeeded, true);
+  assert.equal(succeeded.targetKey, '2026-12-20');
+  assert.equal(succeeded.nextSettings.lastSuccessPeriodKey, '2026-12-20');
+  assert.equal(succeeded.nextSettings.pendingPeriodKey, null);
+  assert.equal(succeeded.nextSettings.lastFailAt, null);
+  assert.equal(succeeded.nextSettings.lastUploadAt, later.toISOString());
 });
 
 test('validateBackupPayload accepts valid backups and rejects malformed JSON', () => {

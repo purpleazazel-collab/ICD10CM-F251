@@ -71,6 +71,18 @@ export function loadSettings(): AppSettings {
           typeof parsed.lastUploadDateKey === 'string'
             ? parsed.lastUploadDateKey
             : null,
+        lastSuccessPeriodKey:
+          typeof parsed.lastSuccessPeriodKey === 'string'
+            ? parsed.lastSuccessPeriodKey
+            : null,
+        pendingPeriodKey:
+          typeof parsed.pendingPeriodKey === 'string'
+            ? parsed.pendingPeriodKey
+            : null,
+        lastFailAt:
+          typeof parsed.lastFailAt === 'number' && Number.isFinite(parsed.lastFailAt)
+            ? parsed.lastFailAt
+            : null,
       };
     }
   } catch {

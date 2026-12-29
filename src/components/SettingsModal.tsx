@@ -116,6 +116,9 @@ export function SettingsModal({
         lastUploadAt: settings.lastUploadAt,
         lastUploadFilename: settings.lastUploadFilename,
         lastUploadDateKey: settings.lastUploadDateKey,
+        lastSuccessPeriodKey: settings.lastSuccessPeriodKey,
+        pendingPeriodKey: settings.pendingPeriodKey,
+        lastFailAt: settings.lastFailAt,
       },
     };
     const dateStamp = new Date().toISOString().slice(0, 10);
@@ -307,12 +310,22 @@ export function SettingsModal({
                   htmlFor="auto-upload-toggle"
                   className="text-sm font-bold text-[#5C4B3B] cursor-pointer block"
                 >
-                  每週日（或每滿 7 天打開網頁時）自動觸發上傳本週報表
+                  每週日（台北時間固定週期鍵）自動上傳本週報表，失敗會於 30 分鐘後自動補傳
                 </label>
                 <p className="text-xs text-[#7E6B58] mt-1 tabular-nums">
                   上次上傳時間：{formattedLastUpload}
                   {settings.lastUploadFilename ? `（${settings.lastUploadFilename}）` : ''}
                 </p>
+                {(settings.lastSuccessPeriodKey || settings.pendingPeriodKey) && (
+                  <p className="text-xs text-[#7E6B58] mt-0.5 tabular-nums">
+                    {settings.lastSuccessPeriodKey
+                      ? `已完成週期：${settings.lastSuccessPeriodKey}`
+                      : '尚未完成任何週期'}
+                    {settings.pendingPeriodKey
+                      ? ` · 待補傳週期：${settings.pendingPeriodKey}`
+                      : ''}
+                  </p>
+                )}
               </div>
               <button
                 id="auto-upload-toggle"

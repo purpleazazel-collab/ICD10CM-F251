@@ -19,9 +19,10 @@ import {
   getDateRangeEndingAt,
   getLightInfo,
   getLocalDateString,
+  getSundayKey,
   getWeekdayLabel,
+  maybeAutoUploadWeeklyReport,
   shiftDateString,
-  shouldAutoUploadWeekly,
 } from './utils/wellness';
 import {
   downloadTextFile,
@@ -109,11 +110,15 @@ export default function App() {
 
       if (result.ok) {
         const now = new Date();
+        const currentSundayKey = getSundayKey(now);
         const nextSettings: AppSettings = {
           ...settings,
           lastUploadAt: now.toISOString(),
           lastUploadFilename: weeklyReport.filename,
           lastUploadDateKey: getLocalDateString(now),
+          lastSuccessPeriodKey: currentSundayKey,
+          pendingPeriodKey: null,
+          lastFailAt: null,
         };
         setSettings(nextSettings);
         saveSettings(nextSettings);
@@ -173,14 +178,47 @@ export default function App() {
     [settings.gasWebAppUrl, settings.gasToken]
   );
 
-  // Auto-trigger weekly upload on Sunday or >= 7 days since last upload
+  // Auto-trigger weekly upload using fixed Asia/Taipei Sunday period key with retry & 30-min cooldown
   useEffect(() => {
     if (autoUploadTriggeredRef.current) return;
-    if (shouldAutoUploadWeekly(settings)) {
-      autoUploadTriggeredRef.current = true;
-      void handleUploadWeekly(true);
-    }
-  }, [settings, handleUploadWeekly]);
+    if (!settings.autoUploadWeekly || !settings.gasWebAppUrl.trim()) return;
+
+    autoUploadTriggeredRef.current = true;
+    void (async () => {
+      const outcome = await maybeAutoUploadWeeklyReport(
+        settings,
+        (targetKey) => buildWeeklyReport(records, targetKey),
+        (report) =>
+          uploadReportToGas(
+            settings.gasWebAppUrl,
+            settings.gasToken,
+            report.filename,
+            report.content
+          ),
+        {
+          onPendingChange: (pendingState) => {
+            setSettings(pendingState);
+            saveSettings(pendingState);
+          },
+        }
+      );
+
+      if (!outcome.attempted) return;
+
+      setSettings(outcome.nextSettings);
+      saveSettings(outcome.nextSettings);
+
+      if (outcome.succeeded && outcome.report) {
+        setAutoBanner(
+          `已自動上傳週期 ${outcome.targetKey} 報表「${outcome.report.filename}」至 Google 雲端硬碟。`
+        );
+      } else {
+        setAutoBanner(
+          `週期 ${outcome.targetKey} 自動上傳未完成（將於 30 分鐘冷卻後補傳）：${outcome.message ?? ''}`
+        );
+      }
+    })();
+  }, [records, settings]);
 
   const handleDownloadWeekly = useCallback(() => {
     downloadTextFile(
