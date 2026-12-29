@@ -8,23 +8,27 @@ import {
   DailyEntry,
   RecordsMap,
   RecordsSyncApiResponse,
+  SyncMode,
   buildGasGetUrl,
   buildGasRecordsGetUrl,
+  buildSyncRecordsPostPayload,
   canUploadRecords,
   createSeedRecords,
+  extractRecordsMapFromRaw,
   formatResponseSnippet,
   getLocalDateString,
   isPlaceholderGasUrl,
-  isValidEntry,
   normalizeDateKey,
   normalizeEntry,
+  normalizeRecordsMap,
   parseCloudSyncResponse,
   parseRecordsSyncResponse,
   parseRecordsUploadResponse,
   resolveEffectiveGasUrl,
 } from './wellness';
 
-const RECORDS_STORAGE_KEY = 'warm_wellness_diary_records_v1';
+export const STORAGE_KEY = 'mind_tracker_records_v1';
+const LEGACY_RECORDS_STORAGE_KEY = 'warm_wellness_diary_records_v1';
 const SETTINGS_STORAGE_KEY = 'warm_wellness_diary_settings_v1';
 const SEEDED_FLAG_KEY = 'warm_wellness_diary_seeded_v1';
 
@@ -34,23 +38,26 @@ export function getEffectiveGasUrl(customUrl: string): string {
 
 export function loadRecords(): RecordsMap {
   try {
-    const raw = localStorage.getItem(RECORDS_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as Record<string, unknown>;
-      const valid: RecordsMap = {};
-      for (const [k, v] of Object.entries(parsed)) {
-        const key = normalizeDateKey(k);
-        if (key && isValidEntry(v)) {
-          valid[key] = normalizeEntry({ ...v, date: key });
-        }
-      }
-      return valid;
+    const rawPrimary = localStorage.getItem(STORAGE_KEY);
+    if (rawPrimary) {
+      const parsed = JSON.parse(rawPrimary) as unknown;
+      return extractRecordsMapFromRaw(parsed);
+    }
+
+    // 無痛遷移舊版 storage key 至統一的 mind_tracker_records_v1
+    const rawLegacy = localStorage.getItem(LEGACY_RECORDS_STORAGE_KEY);
+    if (rawLegacy) {
+      const parsed = JSON.parse(rawLegacy) as unknown;
+      const migrated = extractRecordsMapFromRaw(parsed);
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(migrated));
+      localStorage.setItem(SEEDED_FLAG_KEY, '1');
+      return migrated;
     }
 
     // Seed gentle sample entries on very first visit so the trend chart & weekly report are ready to explore
     if (!localStorage.getItem(SEEDED_FLAG_KEY)) {
       const seed = createSeedRecords(getLocalDateString());
-      localStorage.setItem(RECORDS_STORAGE_KEY, JSON.stringify(seed));
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(seed));
       localStorage.setItem(SEEDED_FLAG_KEY, '1');
       return seed;
     }
@@ -62,7 +69,8 @@ export function loadRecords(): RecordsMap {
 
 export function saveRecords(records: RecordsMap): void {
   try {
-    localStorage.setItem(RECORDS_STORAGE_KEY, JSON.stringify(records));
+    const normalized = normalizeRecordsMap(records);
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(normalized));
     localStorage.setItem(SEEDED_FLAG_KEY, '1');
   } catch {
     // Ignore storage quota errors silently
@@ -196,9 +204,10 @@ async function parseGasJsonResponse(
   const rawText = await res.text();
   const snippet = formatResponseSnippet(rawText, 120);
 
-  if (!res.ok) {
+  if (res.status !== 200) {
     return {
       ok: false,
+      httpStatus: res.status,
       message: `${actionLabel}失敗（HTTP ${res.status}）${snippet ? `：${snippet}` : ''}`,
     };
   }
@@ -206,6 +215,7 @@ async function parseGasJsonResponse(
   if (!rawText.trim()) {
     return {
       ok: false,
+      httpStatus: res.status,
       message: `${actionLabel}失敗：雲端回傳為空（HTTP ${res.status}）`,
     };
   }
@@ -216,6 +226,7 @@ async function parseGasJsonResponse(
   } catch {
     return {
       ok: false,
+      httpStatus: res.status,
       message: `${actionLabel}失敗：雲端回傳非 JSON 格式（HTTP ${res.status}）：${snippet}`,
     };
   }
@@ -226,11 +237,12 @@ async function parseGasJsonResponse(
     const detail = snippet ? `，回應前 120 字：${snippet}` : '';
     return {
       ok: false,
+      httpStatus: res.status,
       message: `${baseMsg}（HTTP ${res.status}${detail}）`,
     };
   }
 
-  return parsed;
+  return { ...parsed, httpStatus: res.status };
 }
 
 async function parseGasUploadResponse(
@@ -243,6 +255,7 @@ async function parseGasUploadResponse(
   if (!res.ok) {
     return {
       ok: false,
+      httpStatus: res.status,
       message: `${actionLabel}失敗（HTTP ${res.status}）${snippet ? `：${snippet}` : ''}`,
     };
   }
@@ -250,6 +263,7 @@ async function parseGasUploadResponse(
   if (!rawText.trim()) {
     return {
       ok: false,
+      httpStatus: res.status,
       message: `${actionLabel}失敗：雲端回傳為空（HTTP ${res.status}）`,
     };
   }
@@ -260,6 +274,7 @@ async function parseGasUploadResponse(
   } catch {
     return {
       ok: false,
+      httpStatus: res.status,
       message: `${actionLabel}失敗：雲端回傳非 JSON 格式（HTTP ${res.status}）：${snippet}`,
     };
   }
@@ -270,11 +285,12 @@ async function parseGasUploadResponse(
     const detail = snippet ? `，回應前 120 字：${snippet}` : '';
     return {
       ok: false,
+      httpStatus: res.status,
       message: `${baseMsg}（HTTP ${res.status}${detail}）`,
     };
   }
 
-  return parsed;
+  return { ...parsed, httpStatus: res.status };
 }
 
 /**
@@ -304,10 +320,16 @@ export async function fetchCloudRecordsFromGas(
   }
 }
 
+export interface PushSyncOptions {
+  mode: SyncMode;
+  targetDate?: string | null;
+  forceOverwriteDates?: string[];
+}
+
 /**
  * Push a SINGLE date entry merged with existing cloud records via POST text/plain.
- * Always sends action: "sync_records" with records map (and zero filename field)
- * so GAS doPost never falls through to its weekly .md upload branch.
+ * Always sends action: "sync_records", mode, targetDate, forceOverwriteDates, and records
+ * (zero filename field) so GAS doPost never falls through to its weekly .md upload branch.
  */
 export async function pushSingleRecordToGas(
   url: string,
@@ -326,27 +348,19 @@ export async function pushSingleRecordToGas(
     return { ok: false, message: check.message };
   }
 
-  const normalizedExisting: RecordsMap = {};
-  for (const [k, v] of Object.entries(existingCloudRecords)) {
-    const nk = normalizeDateKey(k);
-    if (nk && v && typeof v === 'object' && !Array.isArray(v)) {
-      normalizedExisting[nk] = normalizeEntry({ ...v, date: nk });
-    }
-  }
-
+  const normalizedExisting = normalizeRecordsMap(existingCloudRecords);
   const normalizedEntry = normalizeEntry({ ...entry, date: targetKey });
   const mergedRecords: RecordsMap = {
     ...normalizedExisting,
     [targetKey]: normalizedEntry,
   };
 
-  const trimmedToken = token.trim();
-  const payload = JSON.stringify({
-    action: 'sync_records',
+  const payloadObj = buildSyncRecordsPostPayload({
+    mode: overwrite ? 'overwrite_past' : 'single_today',
+    targetDate: targetKey,
+    forceOverwriteDates: overwrite ? [targetKey] : [],
     records: mergedRecords,
-    date: targetKey,
-    overwrite,
-    ...(trimmedToken ? { token: trimmedToken } : {}),
+    token,
   });
 
   try {
@@ -355,7 +369,7 @@ export async function pushSingleRecordToGas(
       headers: {
         'Content-Type': 'text/plain;charset=utf-8',
       },
-      body: payload,
+      body: JSON.stringify(payloadObj),
     });
 
     return await parseGasUploadResponse(res, '上傳單日紀錄');
@@ -368,12 +382,13 @@ export async function pushSingleRecordToGas(
 /**
  * Push local records to GAS for date-level merge via POST text/plain.
  * 防呆 2：禁止空資料上傳。
- * body: { action: "sync_records", records: localRecords }
+ * body: { action: "sync_records", mode, targetDate, forceOverwriteDates, records }
  */
 export async function pushSyncRecordsToGas(
   url: string,
   localRecords: RecordsMap,
-  token: string
+  token: string,
+  options: PushSyncOptions = { mode: 'full', targetDate: null, forceOverwriteDates: [] }
 ): Promise<RecordsSyncApiResponse> {
   const uploadCheck = canUploadRecords(localRecords);
   if (!uploadCheck.ok) {
@@ -385,11 +400,12 @@ export async function pushSyncRecordsToGas(
     return { ok: false, message: check.message };
   }
 
-  const trimmedToken = token.trim();
-  const payload = JSON.stringify({
-    action: 'sync_records',
+  const payloadObj = buildSyncRecordsPostPayload({
+    mode: options.mode,
+    targetDate: options.targetDate ?? null,
+    forceOverwriteDates: options.forceOverwriteDates ?? [],
     records: localRecords,
-    ...(trimmedToken ? { token: trimmedToken } : {}),
+    token,
   });
 
   try {
@@ -398,7 +414,7 @@ export async function pushSyncRecordsToGas(
       headers: {
         'Content-Type': 'text/plain;charset=utf-8',
       },
-      body: payload,
+      body: JSON.stringify(payloadObj),
     });
 
     return await parseGasUploadResponse(res, '上傳至雲端');

@@ -7,12 +7,14 @@ import {
   appendQuickTag,
   buildGasGetUrl,
   buildGasRecordsGetUrl,
+  buildSyncRecordsPostPayload,
   buildWeeklyReport,
   calculateCheckCount,
   calculateRawCheckCount,
   canUploadRecords,
   createEmptyEntry,
   createSeedRecords,
+  extractRecordsMapFromRaw,
   formatResponseSnippet,
   getLightInfo,
   getSundayKey,
@@ -21,6 +23,7 @@ import {
   maskGasUrl,
   maybeAutoUploadWeeklyReport,
   mergeRecordsByDate,
+  mergeRecordsWithForceOverwrite,
   normalizeDateKey,
   normalizeEntry,
   parseCloudSyncResponse,
@@ -725,4 +728,104 @@ test('normalizeEntry preserves legacy compatibility for moodHeadacheImpact and i
   assert.match(report.content, /頭痛強度影響情緒/);
 });
 
+test('extractRecordsMapFromRaw supports both wrapped { updatedAt, records } and flat date maps', () => {
+  const wrapped = {
+    updatedAt: '2026-12-29T05:00:00.000Z',
+    records: {
+      ' 2026-12-23 ': { mood: 'low', notes: 'wrapped entry' },
+      '2026/12/24': { mood: 'normal', moodHeadacheImpact: true },
+    },
+  };
+  const fromWrapped = extractRecordsMapFromRaw(wrapped);
+  assert.equal(Object.keys(fromWrapped).length, 2);
+  assert.equal(fromWrapped['2026-12-23'].notes, 'wrapped entry');
+  assert.equal(fromWrapped['2026-12-24'].moodHeadacheImpact, true);
 
+  const flat = {
+    '2026-12-25': { mood: 'crisis', notes: 'flat entry' },
+  };
+  const fromFlat = extractRecordsMapFromRaw(flat);
+  assert.equal(Object.keys(fromFlat).length, 1);
+  assert.equal(fromFlat['2026-12-25'].mood, 'crisis');
+  assert.equal(fromFlat['2026-12-25'].moodHeadacheImpact, false);
+});
+
+test('mergeRecordsWithForceOverwrite overrides only specified dates even if remote is newer', () => {
+  const local = {
+    '2026-12-28': normalizeEntry({
+      ...createEmptyEntry('2026-12-28'),
+      mood: 'low',
+      moodHeadacheImpact: true,
+      notes: 'local force overwrite',
+      updatedAt: '2026-12-28T08:00:00.000Z',
+    }),
+    '2026-12-27': normalizeEntry({
+      ...createEmptyEntry('2026-12-27'),
+      notes: 'older local',
+      updatedAt: '2026-12-27T08:00:00.000Z',
+    }),
+  };
+  const remote = {
+    '2026-12-28': normalizeEntry({
+      ...createEmptyEntry('2026-12-28'),
+      mood: 'normal',
+      notes: 'newer remote',
+      updatedAt: '2026-12-29T10:00:00.000Z',
+    }),
+    '2026-12-27': normalizeEntry({
+      ...createEmptyEntry('2026-12-27'),
+      notes: 'newer remote 27',
+      updatedAt: '2026-12-29T10:00:00.000Z',
+    }),
+    '2026-12-26': normalizeEntry({
+      ...createEmptyEntry('2026-12-26'),
+      notes: 'keep untouched remote',
+      updatedAt: '2026-12-26T10:00:00.000Z',
+    }),
+  };
+
+  const result = mergeRecordsWithForceOverwrite(local, remote, [' 2026-12-28 ']);
+  assert.equal(result.merged['2026-12-28'].notes, 'local force overwrite');
+  assert.equal(result.merged['2026-12-28'].moodHeadacheImpact, true);
+  assert.equal(result.merged['2026-12-27'].notes, 'newer remote 27');
+  assert.equal(result.merged['2026-12-26'].notes, 'keep untouched remote');
+});
+
+test('buildSyncRecordsPostPayload always includes action, mode, targetDate, forceOverwriteDates, and records', () => {
+  const rec = {
+    '2026-12-28': normalizeEntry({
+      ...createEmptyEntry('2026-12-28'),
+      mood: 'low',
+      moodHeadacheImpact: true,
+    }),
+  };
+  const payload = buildSyncRecordsPostPayload({
+    mode: 'overwrite_past',
+    targetDate: ' 2026/12/28 ',
+    forceOverwriteDates: ['2026-12-28', '2026/12/28', 'invalid'],
+    records: rec,
+    token: ' test-token ',
+  });
+
+  assert.equal(payload.action, 'sync_records');
+  assert.equal(payload.mode, 'overwrite_past');
+  assert.equal(payload.targetDate, '2026-12-28');
+  assert.deepEqual(payload.forceOverwriteDates, ['2026-12-28']);
+  assert.equal(payload.records['2026-12-28'].moodHeadacheImpact, true);
+  assert.equal(payload.token, 'test-token');
+  assert.equal('filename' in payload, false);
+});
+
+test('validateBackupPayload accepts wrapped partial legacy JSON with normalized date keys', () => {
+  const parsed = validateBackupPayload({
+    updatedAt: '2026-12-29T00:00:00.000Z',
+    records: {
+      ' 2026-12-23 ': { mood: 'low', notes: 'legacy row' },
+      '2026/12/29': { mood: 'normal', moodHeadacheImpact: true },
+    },
+  });
+  assert.equal(parsed.valid, true);
+  assert.equal(parsed.count, 2);
+  assert.equal(parsed.records?.['2026-12-23'].moodHeadacheImpact, false);
+  assert.equal(parsed.records?.['2026-12-29'].moodHeadacheImpact, true);
+});

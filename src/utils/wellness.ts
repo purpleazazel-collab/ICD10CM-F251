@@ -930,6 +930,26 @@ export function mergeRecordsByDate(
   };
 }
 
+export type SyncMode = 'full' | 'single_today' | 'overwrite_past';
+
+export interface SyncDebugInfo {
+  source: string;
+  timestamp: string;
+  storageKey: string;
+  activeDate: string;
+  totalCount: number;
+  activeEntryExists: boolean;
+  activeMood: MoodType | null;
+  activeMoodHeadacheImpact: boolean;
+  activeCheckCount: number | null;
+  httpStatus?: number | null;
+  action?: string | null;
+  mode?: SyncMode | null;
+  targetDate?: string | null;
+  forceOverwriteDates?: string[];
+  note?: string;
+}
+
 export interface RecordsSyncApiResponse {
   ok: boolean;
   records?: RecordsMap;
@@ -937,6 +957,7 @@ export interface RecordsSyncApiResponse {
   message?: string;
   isWeeklyReportResponse?: boolean;
   filename?: string | null;
+  httpStatus?: number | null;
 }
 
 export function normalizeRecordsMap(raw: unknown): RecordsMap {
@@ -957,6 +978,97 @@ export function normalizeRecordsMap(raw: unknown): RecordsMap {
     }
   }
   return valid;
+}
+
+/**
+ * 相容讀取 { updatedAt, records: { "YYYY-MM-DD": {...} } } 與扁平 { "YYYY-MM-DD": {...} }
+ * 兩種儲存/備份結構，統一回傳正規化後的 RecordsMap。
+ */
+export function extractRecordsMapFromRaw(raw: unknown): RecordsMap {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const obj = raw as Record<string, unknown>;
+  const source =
+    obj.records && typeof obj.records === 'object' && !Array.isArray(obj.records)
+      ? obj.records
+      : obj;
+  return normalizeRecordsMap(source);
+}
+
+/**
+ * 合併本機與雲端紀錄：
+ * - forceOverwriteDates 內指定的日期強制以本機版本覆蓋（即使雲端 updatedAt 較新）。
+ * - 其餘日期一律保留兩端並以較新 updatedAt 為準，絕不誤刪其他日期。
+ */
+export function mergeRecordsWithForceOverwrite(
+  localRecords: RecordsMap,
+  remoteRecords: RecordsMap,
+  forceOverwriteDates: string[] = []
+): MergeResult {
+  const normLocal = normalizeRecordsMap(localRecords);
+  const normRemote = normalizeRecordsMap(remoteRecords);
+  const baseMerge = mergeRecordsByDate(normLocal, normRemote);
+  const forcedSet = new Set(
+    forceOverwriteDates.map((d) => normalizeDateKey(d)).filter(Boolean)
+  );
+  if (forcedSet.size === 0) return baseMerge;
+
+  const merged: RecordsMap = { ...baseMerge.merged };
+  const localNewerSet = new Set(baseMerge.localNewerKeys);
+  const remoteUpdatedSet = new Set(baseMerge.remoteUpdatedKeys);
+
+  for (const key of forcedSet) {
+    const localEntry = normLocal[key];
+    if (localEntry) {
+      merged[key] = normalizeEntry({ ...localEntry, date: key });
+      localNewerSet.add(key);
+      remoteUpdatedSet.delete(key);
+    }
+  }
+
+  const localNewerKeys = Array.from(localNewerSet).sort();
+  return {
+    merged,
+    localNeedsPush: localNewerKeys.length > 0,
+    remoteUpdatedKeys: Array.from(remoteUpdatedSet).sort(),
+    localNewerKeys,
+  };
+}
+
+export interface SyncRecordsPostPayload {
+  action: 'sync_records';
+  mode: SyncMode;
+  targetDate: string | null;
+  forceOverwriteDates: string[];
+  records: RecordsMap;
+  token?: string;
+}
+
+export function buildSyncRecordsPostPayload(params: {
+  mode: SyncMode;
+  targetDate: string | null;
+  forceOverwriteDates?: string[];
+  records: RecordsMap;
+  token?: string;
+}): SyncRecordsPostPayload {
+  const normalizedTarget = params.targetDate
+    ? normalizeDateKey(params.targetDate) || null
+    : null;
+  const normalizedForced = Array.from(
+    new Set(
+      (params.forceOverwriteDates ?? [])
+        .map((d) => normalizeDateKey(d))
+        .filter(Boolean)
+    )
+  );
+  const trimmedToken = (params.token ?? '').trim();
+  return {
+    action: 'sync_records',
+    mode: params.mode,
+    targetDate: normalizedTarget,
+    forceOverwriteDates: normalizedForced,
+    records: normalizeRecordsMap(params.records),
+    ...(trimmedToken ? { token: trimmedToken } : {}),
+  };
 }
 
 export function isPlaceholderGasUrl(url: string): boolean {
@@ -1284,14 +1396,28 @@ export function validateBackupPayload(raw: unknown): {
   }
   const obj = raw as Record<string, unknown>;
   const sourceRecords =
-    obj.records && typeof obj.records === 'object'
+    obj.records && typeof obj.records === 'object' && !Array.isArray(obj.records)
       ? (obj.records as Record<string, unknown>)
       : obj;
 
   const validRecords: RecordsMap = {};
   for (const [key, val] of Object.entries(sourceRecords)) {
-    if (/^\d{4}-\d{2}-\d{2}$/.test(key) && isValidEntry(val)) {
-      validRecords[key] = normalizeEntry({ ...val, date: key });
+    const normalizedKey = normalizeDateKey(key);
+    if (
+      normalizedKey &&
+      val &&
+      typeof val === 'object' &&
+      !Array.isArray(val) &&
+      (isValidEntry(val) ||
+        'mood' in (val as Record<string, unknown>) ||
+        'behaviors' in (val as Record<string, unknown>) ||
+        'sleep' in (val as Record<string, unknown>) ||
+        'notes' in (val as Record<string, unknown>))
+    ) {
+      validRecords[normalizedKey] = normalizeEntry({
+        ...(val as Partial<DailyEntry>),
+        date: normalizedKey,
+      });
     }
   }
 

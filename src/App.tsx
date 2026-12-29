@@ -1,10 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   CloudUpload,
   Download,
+  FileJson,
   FileText,
   Settings,
   Upload,
@@ -13,6 +16,8 @@ import {
   AppSettings,
   DailyEntry,
   RecordsMap,
+  SyncDebugInfo,
+  SyncMode,
   buildWeeklyReport,
   calculateCheckCount,
   canUploadRecords,
@@ -26,13 +31,16 @@ import {
   isEntryBlank,
   maybeAutoUploadWeeklyReport,
   mergeRecordsByDate,
+  mergeRecordsWithForceOverwrite,
   normalizeDateKey,
   normalizeEntry,
+  normalizeRecordsMap,
   shiftDateString,
-  upsertSingleRecord,
+  validateBackupPayload,
   validateCloudDownloadRecords,
 } from './utils/wellness';
 import {
+  STORAGE_KEY,
   downloadTextFile,
   fetchCloudRecordsFromGas,
   getEffectiveGasUrl,
@@ -63,7 +71,7 @@ export default function App() {
   const todayStr = useMemo(() => getLocalDateString(), []);
   const [records, setRecords] = useState<RecordsMap>(() => loadRecords());
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
-  const [selectedDate, setSelectedDate] = useState<string>(todayStr);
+  const [activeDateRaw, setActiveDateRaw] = useState<string>(todayStr);
   const [saveHint, setSaveHint] = useState<string>('已自動儲存於本機');
   const [previewOpen, setPreviewOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -78,25 +86,58 @@ export default function App() {
   const [dirtyDates, setDirtyDates] = useState<Record<string, true>>({});
   const [overwriteTarget, setOverwriteTarget] = useState<DailyEntry | null>(null);
   const [formRevision, setFormRevision] = useState(0);
+  const [showDebug, setShowDebug] = useState(false);
+  const [debugInfo, setDebugInfo] = useState<SyncDebugInfo | null>(() => {
+    const initial = loadRecords();
+    const entry = initial[todayStr];
+    return {
+      source: 'init_load',
+      timestamp: new Date().toISOString(),
+      storageKey: STORAGE_KEY,
+      activeDate: todayStr,
+      totalCount: Object.keys(initial).length,
+      activeEntryExists: Boolean(entry),
+      activeMood: entry?.mood ?? null,
+      activeMoodHeadacheImpact: Boolean(entry?.moodHeadacheImpact),
+      activeCheckCount: entry ? calculateCheckCount(entry) : null,
+      note: '已從單一資料來源載入本機紀錄',
+    };
+  });
+
   const autoUploadTriggeredRef = useRef(false);
   const recordsRef = useRef<RecordsMap>(records);
   recordsRef.current = records;
+  const headerImportInputRef = useRef<HTMLInputElement | null>(null);
 
-  const normalizedSelectedDate = useMemo(
-    () => normalizeDateKey(selectedDate) || todayStr,
-    [selectedDate, todayStr]
+  const activeDate = useMemo(
+    () => normalizeDateKey(activeDateRaw) || todayStr,
+    [activeDateRaw, todayStr]
+  );
+
+  const setActiveDate = useCallback(
+    (next: string | ((prev: string) => string)) => {
+      setActiveDateRaw((prev) => {
+        const currentNorm = normalizeDateKey(prev) || todayStr;
+        const rawValue = typeof next === 'function' ? next(currentNorm) : next;
+        return normalizeDateKey(rawValue) || currentNorm;
+      });
+    },
+    [todayStr]
   );
 
   const currentEntry: DailyEntry = useMemo(
-    () => records[normalizedSelectedDate] ?? createEmptyEntry(normalizedSelectedDate),
-    [records, normalizedSelectedDate]
+    () =>
+      records[activeDate]
+        ? normalizeEntry({ ...records[activeDate], date: activeDate })
+        : createEmptyEntry(activeDate),
+    [records, activeDate]
   );
 
   const checkCount = useMemo(() => calculateCheckCount(currentEntry), [currentEntry]);
   const lightInfo = useMemo(() => getLightInfo(checkCount), [checkCount]);
 
-  // Weekly report covers the most recent 7 days ending today (or selectedDate if viewing ahead)
-  const reportEndDate = selectedDate > todayStr ? selectedDate : todayStr;
+  // Weekly report covers the most recent 7 days ending today (or activeDate if viewing ahead)
+  const reportEndDate = activeDate > todayStr ? activeDate : todayStr;
   const weeklyReport = useMemo(
     () => buildWeeklyReport(records, reportEndDate),
     [records, reportEndDate]
@@ -107,26 +148,78 @@ export default function App() {
     [todayStr]
   );
 
-  // Persist records changes and track edited date for dynamic single-date upload prompts
+  /**
+   * 單一資料更新入口：所有儲存、下載、覆蓋、匯入皆經過這裡，
+   * 保證 localStorage (STORAGE_KEY)、recordsRef、React state、表單與除錯資訊一致。
+   */
+  const onRecordsUpdated = useCallback(
+    (
+      nextRecords: RecordsMap,
+      meta: {
+        source: string;
+        targetDate?: string | null;
+        forceRemount?: boolean;
+        httpStatus?: number | null;
+        action?: string | null;
+        mode?: SyncMode | null;
+        forceOverwriteDates?: string[];
+        note?: string;
+      }
+    ): RecordsMap => {
+      const normalized = normalizeRecordsMap(nextRecords);
+      recordsRef.current = normalized;
+      saveRecords(normalized);
+      setRecords(normalized);
+      if (meta.forceRemount) {
+        setFormRevision((r) => r + 1);
+      }
+
+      const inspectDate = normalizeDateKey(meta.targetDate ?? activeDate) || activeDate;
+      const inspectedEntry = normalized[inspectDate];
+      setDebugInfo({
+        source: meta.source,
+        timestamp: new Date().toISOString(),
+        storageKey: STORAGE_KEY,
+        activeDate: inspectDate,
+        totalCount: Object.keys(normalized).length,
+        activeEntryExists: Boolean(inspectedEntry),
+        activeMood: inspectedEntry?.mood ?? null,
+        activeMoodHeadacheImpact: Boolean(inspectedEntry?.moodHeadacheImpact),
+        activeCheckCount: inspectedEntry ? calculateCheckCount(inspectedEntry) : null,
+        httpStatus: meta.httpStatus ?? null,
+        action: meta.action ?? null,
+        mode: meta.mode ?? null,
+        targetDate: meta.targetDate ?? null,
+        forceOverwriteDates: meta.forceOverwriteDates ?? [],
+        note: meta.note,
+      });
+
+      return normalized;
+    },
+    [activeDate]
+  );
+
+  // Persist form changes with normalized YYYY-MM-DD key and track dirty state
   const handleEntryChange = useCallback(
     (next: DailyEntry) => {
       const targetKey = normalizeDateKey(next.date);
       if (!targetKey) return;
-      const stamped: DailyEntry = {
+      const stamped: DailyEntry = normalizeEntry({
         ...next,
         date: targetKey,
         updatedAt: new Date().toISOString(),
-      };
-      setRecords((prev) => {
-        const updated = { ...prev, [targetKey]: stamped };
-        recordsRef.current = updated;
-        saveRecords(updated);
-        return updated;
+      });
+      const updated = { ...recordsRef.current, [targetKey]: stamped };
+      onRecordsUpdated(updated, {
+        source: 'local_edit',
+        targetDate: targetKey,
+        forceRemount: false,
+        note: '表單欄位已即時儲存至本機',
       });
       setDirtyDates((prev) => ({ ...prev, [targetKey]: true }));
       setSaveHint('已自動儲存於本機');
     },
-    []
+    [onRecordsUpdated]
   );
 
   const handleSaveSettings = useCallback((next: AppSettings) => {
@@ -171,7 +264,7 @@ export default function App() {
     [settings, weeklyReport.content, weeklyReport.filename]
   );
 
-  // Safe single-direction Download from GAS (?action=get_records&t=...) with anti-wipe guardrails
+  // Safe single-direction Download from GAS (?action=get_records&t=...) with strict anti-wipe guards
   const handleDownloadCloud = useCallback(
     async (overrideUrl?: string, overrideToken?: string): Promise<{ ok: boolean; message: string }> => {
       const targetUrl = overrideUrl ?? settings.gasWebAppUrl;
@@ -187,15 +280,35 @@ export default function App() {
 
       if (!checked.ok || !checked.merged) {
         setSyncStatus('offline');
+        setDebugInfo((prev) => ({
+          source: 'cloud_download_blocked',
+          timestamp: new Date().toISOString(),
+          storageKey: STORAGE_KEY,
+          activeDate,
+          totalCount: Object.keys(recordsRef.current).length,
+          activeEntryExists: Boolean(recordsRef.current[activeDate]),
+          activeMood: recordsRef.current[activeDate]?.mood ?? null,
+          activeMoodHeadacheImpact: Boolean(recordsRef.current[activeDate]?.moodHeadacheImpact),
+          activeCheckCount: recordsRef.current[activeDate]
+            ? calculateCheckCount(recordsRef.current[activeDate])
+            : null,
+          httpStatus: pullRes.httpStatus ?? null,
+          action: 'get_records',
+          note: checked.message || prev?.note,
+        }));
         const err = { ok: false, message: checked.message };
         setSyncBanner(err);
         return err;
       }
 
-      recordsRef.current = checked.merged;
-      setRecords(checked.merged);
-      saveRecords(checked.merged);
-      setFormRevision((r) => r + 1);
+      onRecordsUpdated(checked.merged, {
+        source: 'cloud_download',
+        targetDate: activeDate,
+        forceRemount: true,
+        httpStatus: pullRes.httpStatus ?? 200,
+        action: 'get_records',
+        note: checked.message,
+      });
 
       const syncedAt =
         pullRes.updatedAt && Number.isFinite(Date.parse(pullRes.updatedAt))
@@ -212,10 +325,10 @@ export default function App() {
       setSyncBanner(okResult);
       return okResult;
     },
-    [settings.gasWebAppUrl, settings.gasToken]
+    [settings.gasWebAppUrl, settings.gasToken, activeDate, onRecordsUpdated]
   );
 
-  // Safe single-direction Upload (pre-reads ?action=get_records&t=... then merges by YYYY-MM-DD)
+  // Safe single-direction Upload (full date-level merge via action: "sync_records")
   const handleUploadCloud = useCallback(
     async (overrideUrl?: string, overrideToken?: string): Promise<{ ok: boolean; message: string }> => {
       const uploadGuard = canUploadRecords(recordsRef.current);
@@ -232,7 +345,7 @@ export default function App() {
       setSyncStatus('uploading');
       setSyncBanner(null);
 
-      // 上傳前先讀取雲端現有紀錄，確保以 YYYY-MM-DD 單位合併並偵測端點是否正確
+      // 上傳前先讀取雲端現有紀錄，確認端點正確且按 YYYY-MM-DD 單位合併
       const preRead = await fetchCloudRecordsFromGas(targetUrl, targetToken);
       if (!preRead.ok) {
         setSyncing(false);
@@ -251,7 +364,11 @@ export default function App() {
           ? mergeRecordsByDate(recordsRef.current, remoteBefore).merged
           : recordsRef.current;
 
-      const res = await pushSyncRecordsToGas(targetUrl, payloadToPush, targetToken);
+      const res = await pushSyncRecordsToGas(targetUrl, payloadToPush, targetToken, {
+        mode: 'full',
+        targetDate: null,
+        forceOverwriteDates: [],
+      });
       setSyncing(false);
 
       if (!res.ok) {
@@ -271,15 +388,20 @@ export default function App() {
         return infoResult;
       }
 
-      // Apply safe date-level merge with returned cloud records
       const merged =
         res.records && Object.keys(res.records).length > 0
           ? mergeRecordsByDate(payloadToPush, res.records).merged
           : payloadToPush;
-      recordsRef.current = merged;
-      setRecords(merged);
-      saveRecords(merged);
-      setFormRevision((r) => r + 1);
+      onRecordsUpdated(merged, {
+        source: 'cloud_upload_full',
+        targetDate: activeDate,
+        forceRemount: true,
+        httpStatus: res.httpStatus ?? 200,
+        action: 'sync_records',
+        mode: 'full',
+        forceOverwriteDates: [],
+        note: `已按日期合併並同步 ${Object.keys(merged).length} 天紀錄`,
+      });
       setDirtyDates({});
 
       const syncedAt =
@@ -302,10 +424,10 @@ export default function App() {
       setSyncBanner(okResult);
       return okResult;
     },
-    [settings.gasWebAppUrl, settings.gasToken]
+    [settings.gasWebAppUrl, settings.gasToken, activeDate, onRecordsUpdated]
   );
 
-  // Single-date merge upload helper (pre-reads ?action=get_records&t=... then updates only this YYYY-MM-DD)
+  // Single-date upload / overwrite flow with explicit mode, targetDate, forceOverwriteDates & blank-form guard
   const handleUpsertSingleDate = useCallback(
     async (targetEntry: DailyEntry, overwrite: boolean): Promise<{ ok: boolean; message: string }> => {
       const targetKey = normalizeDateKey(targetEntry.date);
@@ -326,11 +448,13 @@ export default function App() {
         return blocked;
       }
 
-      const stamped: DailyEntry = {
+      const stamped: DailyEntry = normalizeEntry({
         ...targetEntry,
         date: targetKey,
         updatedAt: new Date().toISOString(),
-      };
+      });
+      const mode: SyncMode = overwrite ? 'overwrite_past' : 'single_today';
+      const forceOverwriteDates = overwrite ? [targetKey] : [];
 
       setSyncing(true);
       setSyncStatus('uploading');
@@ -391,27 +515,41 @@ export default function App() {
         return infoResult;
       }
 
-      // 同步用 GAS 回傳的 json.records[targetDate]（或合併後最新 records）更新 localStorage 與 state
-      const withRemote =
-        preRead.records && Object.keys(preRead.records).length > 0
-          ? mergeRecordsByDate(recordsRef.current, preRead.records).merged
-          : recordsRef.current;
-      let nextRecords: RecordsMap = upsertSingleRecord(withRemote, stamped);
+      // 以 forceOverwriteDates 合併，並用伺服器回傳 records 強制同步 localStorage 與表單畫面
+      const localWithTarget = { ...recordsRef.current, [targetKey]: stamped };
+      let nextRecords = mergeRecordsWithForceOverwrite(
+        localWithTarget,
+        preRead.records ?? {},
+        forceOverwriteDates
+      ).merged;
+
       if (res.records && Object.keys(res.records).length > 0) {
-        nextRecords = mergeRecordsByDate(nextRecords, res.records).merged;
+        nextRecords = mergeRecordsWithForceOverwrite(
+          nextRecords,
+          res.records,
+          []
+        ).merged;
         const serverTarget = res.records[targetKey];
         if (serverTarget && !isEntryBlank(serverTarget)) {
           nextRecords[targetKey] = normalizeEntry({ ...serverTarget, date: targetKey });
         } else if (!isEntryBlank(stamped)) {
           // 防呆：若伺服器回傳該日異常為空，仍保留剛剛實際上傳的非空 stamped
-          nextRecords[targetKey] = normalizeEntry({ ...stamped, date: targetKey });
+          nextRecords[targetKey] = stamped;
         }
       }
 
-      recordsRef.current = nextRecords;
-      saveRecords(nextRecords);
-      setRecords(nextRecords);
-      setFormRevision((r) => r + 1);
+      onRecordsUpdated(nextRecords, {
+        source: overwrite ? 'cloud_overwrite_past' : 'cloud_upload_today',
+        targetDate: targetKey,
+        forceRemount: true,
+        httpStatus: res.httpStatus ?? 200,
+        action: 'sync_records',
+        mode,
+        forceOverwriteDates,
+        note: overwrite
+          ? `已覆蓋雲端 ${targetKey} 並重新同步表單`
+          : `已僅上傳當日 ${targetKey} 並重新同步表單`,
+      });
       setDirtyDates((prev) => {
         const copy = { ...prev };
         delete copy[targetKey];
@@ -440,7 +578,7 @@ export default function App() {
       setSyncBanner(okResult);
       return okResult;
     },
-    [settings.gasWebAppUrl, settings.gasToken]
+    [settings.gasWebAppUrl, settings.gasToken, onRecordsUpdated]
   );
 
   // Auto-trigger weekly Markdown report upload using fixed Asia/Taipei Sunday period key
@@ -495,45 +633,77 @@ export default function App() {
 
   const handleImportBackup = useCallback(
     (importedRecords: RecordsMap, importedSettings?: Partial<AppSettings>) => {
-      setRecords((prev) => {
-        const { merged } = mergeRecordsByDate(prev, importedRecords);
-        saveRecords(merged);
-        return merged;
+      const { merged } = mergeRecordsByDate(recordsRef.current, importedRecords);
+      onRecordsUpdated(merged, {
+        source: 'json_import',
+        targetDate: activeDate,
+        forceRemount: true,
+        note: `已匯入 ${Object.keys(importedRecords).length} 天 JSON 紀錄並按日期合併`,
       });
       if (importedSettings) {
         setSettings((prev) => {
-          const merged = { ...prev, ...importedSettings };
-          saveSettings(merged);
-          return merged;
+          const next = { ...prev, ...importedSettings };
+          saveSettings(next);
+          return next;
         });
       }
     },
-    []
+    [activeDate, onRecordsUpdated]
   );
 
+  // Independent header "匯入 JSON" handler — never checks GAS URL
+  const handleHeaderImportFile = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as unknown;
+      const result = validateBackupPayload(parsed);
+      if (!result.valid || !result.records) {
+        setSyncBanner({ ok: false, message: result.error ?? '無法匯入此 JSON 檔案。' });
+        return;
+      }
+      handleImportBackup(result.records, result.settings);
+      setSyncBanner({
+        ok: true,
+        message: `已成功匯入 ${result.count} 天的紀錄並更新畫面！（無需設定 GAS 網址）`,
+      });
+    } catch {
+      setSyncBanner({
+        ok: false,
+        message: '檔案不是有效的 JSON 格式，請重新確認。',
+      });
+    }
+  };
+
   const handleClearAllRecords = useCallback(() => {
-    const empty: RecordsMap = {};
-    setRecords(empty);
-    saveRecords(empty);
+    onRecordsUpdated({}, {
+      source: 'clear_all',
+      targetDate: activeDate,
+      forceRemount: true,
+      note: '已清除本機全部紀錄',
+    });
     setDirtyDates({});
     setSaveHint('已清除全部紀錄');
-  }, []);
+  }, [activeDate, onRecordsUpdated]);
 
-  const isToday = selectedDate === todayStr;
-  const isPastDate = selectedDate < todayStr;
-  const isCurrentDirty = Boolean(dirtyDates[selectedDate]);
+  const isToday = activeDate === todayStr;
+  const isPastDate = activeDate < todayStr;
+  const isCurrentDirty = Boolean(dirtyDates[activeDate]);
   const localRecordCount = Object.keys(records).length;
 
   return (
     <div className="min-h-screen flex flex-col">
       {/* Compact sticky top status header (<= 15% mobile viewport height) */}
       <header className="sticky top-0 z-30 bg-[#FFF9F0]/92 backdrop-blur-md border-b-2 border-[#EADBC8]">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-[74px] sm:h-[82px] flex items-center justify-between gap-3">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-[74px] sm:h-[82px] flex items-center justify-between gap-2.5 sm:gap-3">
           {/* Left: Mascot + Brand/Status */}
           <div className="flex items-center gap-2.5 sm:gap-3.5 min-w-0">
             <MoodMascot
               level={lightInfo.level}
-              className="w-12 h-12 sm:w-14 sm:h-14 shrink-0"
+              className="w-11 h-11 sm:w-14 sm:h-14 shrink-0"
             />
             <div className="min-w-0">
               <div className="flex items-center gap-2 min-w-0">
@@ -561,14 +731,26 @@ export default function App() {
             </div>
           </div>
 
-          {/* Right: Independent Download, Upload & Settings Buttons */}
+          {/* Right: Exactly 3 independent action buttons — 下載、上傳、匯入 JSON */}
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <input
+              ref={headerImportInputRef}
+              type="file"
+              accept=".json,application/json"
+              onChange={(e) => void handleHeaderImportFile(e)}
+              className="sr-only"
+              aria-hidden="true"
+              tabIndex={-1}
+              data-testid="header-import-json-input"
+            />
+
             <button
               type="button"
               disabled={syncing}
               onClick={() => void handleDownloadCloud()}
-              aria-label="下載（從雲端讀取）"
+              aria-label="下載"
               title="下載（從雲端讀取 mind_tracker_records.json）"
+              data-testid="btn-header-download"
               className="btn-bouncy choice-lip min-h-[44px] min-w-[44px] px-2.5 sm:px-3.5 py-2 rounded-2xl bg-[#DCEFFA] border-2 border-[#8DC9EA] hover:bg-[#CBE6F7] text-[#235F80] font-bold text-sm inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-60"
             >
               <Download
@@ -582,12 +764,13 @@ export default function App() {
               type="button"
               disabled={syncing || localRecordCount === 0}
               onClick={() => void handleUploadCloud()}
-              aria-label="上傳（同步至雲端）"
+              aria-label="上傳"
               title={
                 localRecordCount === 0
                   ? '目前無任何資料可上傳'
                   : '上傳（按日期合併至雲端 mind_tracker_records.json）'
               }
+              data-testid="btn-header-upload"
               className="btn-bouncy choice-lip min-h-[44px] min-w-[44px] px-2.5 sm:px-3.5 py-2 rounded-2xl bg-[#B8E6D0] border-2 border-[#76C9A2] hover:bg-[#A6DFC4] text-[#1E5C3E] font-bold text-sm inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-50"
             >
               <Upload
@@ -599,19 +782,21 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => setSettingsOpen(true)}
-              aria-label="設定"
-              className="btn-bouncy choice-lip min-h-[44px] min-w-[44px] px-2.5 sm:px-3.5 py-2 rounded-2xl bg-[#FFFDFA] border-2 border-[#DEC9B1] hover:border-[#C9AC8E] text-[#5C4B3B] font-bold text-sm inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
+              onClick={() => headerImportInputRef.current?.click()}
+              aria-label="匯入 JSON"
+              title="匯入 JSON 備份（不需設定 GAS 網址）"
+              data-testid="btn-header-import-json"
+              className="btn-bouncy choice-lip min-h-[44px] min-w-[44px] px-2.5 sm:px-3.5 py-2 rounded-2xl bg-[#FFF0C2] border-2 border-[#E6C56B] hover:bg-[#FDE7A6] text-[#6B5215] font-bold text-sm inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
             >
-              <Settings className="w-4 h-4" aria-hidden="true" />
-              <span className="hidden sm:inline">設定</span>
+              <FileJson className="w-4 h-4" aria-hidden="true" />
+              <span className="hidden sm:inline">匯入 JSON</span>
             </button>
           </div>
         </div>
       </header>
 
       <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 py-5 sm:py-7 space-y-5">
-        {/* Explicit cloud Download/Upload result banner (including anti-wipe errors) */}
+        {/* Explicit cloud Download/Upload/Import result banner (including anti-wipe errors) */}
         {syncBanner && (
           <div
             role={syncBanner.ok ? 'status' : 'alert'}
@@ -659,7 +844,7 @@ export default function App() {
               <button
                 type="button"
                 aria-label="前一天"
-                onClick={() => setSelectedDate((d) => shiftDateString(d, -1))}
+                onClick={() => setActiveDate((d) => shiftDateString(d, -1))}
                 className="btn-bouncy choice-lip min-h-[44px] min-w-[44px] rounded-xl bg-[#FAF4EC] border-2 border-[#E5D3BC] hover:bg-[#F3E7D8] text-[#5C4B3B] flex items-center justify-center shrink-0"
               >
                 <ChevronLeft className="w-5 h-5" aria-hidden="true" />
@@ -667,7 +852,7 @@ export default function App() {
 
               <div className="min-w-0 px-1">
                 <p className="text-base sm:text-lg font-black text-[#5C4B3B] leading-tight whitespace-nowrap">
-                  {formatChineseDate(selectedDate)}
+                  {formatChineseDate(activeDate)}
                 </p>
                 <p className="text-xs text-[#7E6B58] mt-0.5 tabular-nums">
                   {isToday ? '今天' : '補記日期'} · {saveHint} ·{' '}
@@ -691,7 +876,7 @@ export default function App() {
               <button
                 type="button"
                 aria-label="後一天"
-                onClick={() => setSelectedDate((d) => shiftDateString(d, 1))}
+                onClick={() => setActiveDate((d) => shiftDateString(d, 1))}
                 className="btn-bouncy choice-lip min-h-[44px] min-w-[44px] rounded-xl bg-[#FAF4EC] border-2 border-[#E5D3BC] hover:bg-[#F3E7D8] text-[#5C4B3B] flex items-center justify-center shrink-0"
               >
                 <ChevronRight className="w-5 h-5" aria-hidden="true" />
@@ -702,10 +887,11 @@ export default function App() {
               <input
                 type="date"
                 aria-label="選擇紀錄日期"
-                value={selectedDate}
+                value={activeDate}
                 onChange={(e) => {
-                  if (/^\d{4}-\d{2}-\d{2}$/.test(e.target.value)) {
-                    setSelectedDate(e.target.value);
+                  const normalized = normalizeDateKey(e.target.value);
+                  if (normalized) {
+                    setActiveDate(normalized);
                   }
                 }}
                 className="min-h-[44px] rounded-xl bg-[#FAF4EC] border-2 border-[#E5D3BC] px-3 py-1.5 text-sm font-bold text-[#5C4B3B] tabular-nums focus:bg-[#FFFDFA] focus:border-[#75B9DE] focus:outline-none"
@@ -713,7 +899,7 @@ export default function App() {
               {!isToday && (
                 <button
                   type="button"
-                  onClick={() => setSelectedDate(todayStr)}
+                  onClick={() => setActiveDate(todayStr)}
                   className="btn-bouncy choice-lip min-h-[44px] px-3.5 py-2 rounded-xl bg-[#DCEFFA] border-2 border-[#9AD3F0] text-[#235F80] text-sm font-bold whitespace-nowrap shrink-0"
                 >
                   回到今天
@@ -728,12 +914,12 @@ export default function App() {
               const entry = records[dateStr];
               const count = entry ? calculateCheckCount(entry) : null;
               const info = count !== null ? getLightInfo(count) : null;
-              const active = dateStr === selectedDate;
+              const active = dateStr === activeDate;
               return (
                 <button
                   key={dateStr}
                   type="button"
-                  onClick={() => setSelectedDate(dateStr)}
+                  onClick={() => setActiveDate(dateStr)}
                   aria-label={`${formatChineseDate(dateStr)}${count !== null ? `，${count} 勾` : '，未紀錄'}`}
                   aria-current={active ? 'date' : undefined}
                   className={`btn-bouncy min-h-[58px] px-1 py-1.5 rounded-2xl border-2 flex flex-col items-center justify-center gap-0.5 tabular-nums ${
@@ -776,7 +962,7 @@ export default function App() {
                 今日紀錄已儲存於本機
               </p>
               <p className="text-xs text-[#236B4A] mt-0.5">
-                只會將今天（{selectedDate}）合併至雲端，不影響其他日期紀錄
+                只會將今天（{activeDate}）合併至雲端，不影響其他日期紀錄
               </p>
             </div>
             <button
@@ -804,7 +990,7 @@ export default function App() {
               />
               <div className="min-w-0">
                 <p className="text-sm font-black text-[#964912]">
-                  您剛修改了歷史紀錄（{selectedDate}）
+                  您剛修改了歷史紀錄（{activeDate}）
                 </p>
                 <p className="text-xs text-[#7D3A0C] mt-0.5">
                   上傳前會先顯示二次確認視窗，只覆蓋這一天、保留雲端其他日期
@@ -826,9 +1012,9 @@ export default function App() {
 
         {/* Main 2-column desktop layout */}
         <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.15fr)_minmax(420px,0.95fr)] gap-5 items-start">
-          {/* Left column: Daily Check-in Form */}
+          {/* Left column: Daily Check-in Form (forced remount on activeDate or cloud sync revision) */}
           <DailyForm
-            key={`${normalizedSelectedDate}-${formRevision}`}
+            key={`${activeDate}-${formRevision}`}
             entry={currentEntry}
             onChange={handleEntryChange}
           />
@@ -838,19 +1024,31 @@ export default function App() {
             <TrendChartCard
               records={records}
               endDate={reportEndDate}
-              selectedDate={selectedDate}
-              onSelectDate={setSelectedDate}
+              selectedDate={activeDate}
+              onSelectDate={setActiveDate}
             />
 
             {/* Weekly Report Card */}
             <section className="storybook-card p-5 sm:p-6 space-y-4" aria-labelledby="report-heading">
-              <div>
-                <h2 id="report-heading" className="text-lg sm:text-xl font-bold text-[#5C4B3B]">
-                  每週 Markdown 報表
-                </h2>
-                <p className="text-xs sm:text-sm text-[#7E6B58] mt-0.5 tabular-nums">
-                  {weeklyReport.startDate} 至 {weeklyReport.endDate} · 已紀錄 {weeklyReport.stats.recordedDays} 天
-                </p>
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <h2 id="report-heading" className="text-lg sm:text-xl font-bold text-[#5C4B3B]">
+                    每週 Markdown 報表
+                  </h2>
+                  <p className="text-xs sm:text-sm text-[#7E6B58] mt-0.5 tabular-nums">
+                    {weeklyReport.startDate} 至 {weeklyReport.endDate} · 已紀錄 {weeklyReport.stats.recordedDays} 天
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSettingsOpen(true)}
+                  aria-label="開啟設定"
+                  data-testid="btn-open-settings"
+                  className="btn-bouncy choice-lip min-h-[40px] px-3 py-1.5 rounded-xl bg-[#FFFDFA] border-2 border-[#DEC9B1] hover:border-[#C9AC8E] text-[#5C4B3B] font-bold text-xs inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <Settings className="w-3.5 h-3.5" aria-hidden="true" />
+                  設定
+                </button>
               </div>
 
               {/* Compact summary grid */}
@@ -937,8 +1135,54 @@ export default function App() {
         </div>
       </main>
 
-      <footer className="max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 text-center text-xs text-[#9C8269]">
-        暖暖身心日記 · 資料僅儲存在您的裝置瀏覽器中，需要幫忙時隨時可以撥打台灣安心專線 1925
+      <footer className="max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 space-y-3 text-center text-xs text-[#9C8269]">
+        <p>暖暖身心日記 · 資料僅儲存在您的裝置瀏覽器中，需要幫忙時隨時可以撥打台灣安心專線 1925</p>
+
+        {/* Collapsible lightweight sync/save debug inspector (off by default) */}
+        <div className="flex flex-col items-center gap-2">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              className="underline underline-offset-2 hover:text-[#5C4B3B] font-bold"
+            >
+              雲端與備份設定
+            </button>
+            <span aria-hidden="true">·</span>
+            <button
+              type="button"
+              onClick={() => setShowDebug((v) => !v)}
+              aria-expanded={showDebug}
+              data-testid="toggle-debug-info"
+              className="inline-flex items-center gap-1 underline underline-offset-2 hover:text-[#5C4B3B] font-bold"
+            >
+              同步／儲存除錯資訊
+              {showDebug ? (
+                <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+              )}
+            </button>
+          </div>
+
+          {showDebug && debugInfo && (
+            <pre
+              data-testid="debug-info-panel"
+              className="w-full max-w-2xl text-left text-[11px] leading-relaxed font-mono bg-[#FAF4EC] border border-[#E5D3BC] text-[#5C4B3B] rounded-2xl p-3.5 overflow-x-auto"
+            >
+              {JSON.stringify(
+                {
+                  ...debugInfo,
+                  currentActiveDate: activeDate,
+                  currentRecordExists: Boolean(records[activeDate]),
+                  formRevision,
+                },
+                null,
+                2
+              )}
+            </pre>
+          )}
+        </div>
       </footer>
 
       <MarkdownPreviewModal
@@ -963,12 +1207,8 @@ export default function App() {
         onConfirm={() => {
           if (!overwriteTarget) return;
           const target = overwriteTarget;
-          void handleUpsertSingleDate(target, true).then((res) => {
-            if (res.ok) {
-              setOverwriteTarget(null);
-            } else {
-              setOverwriteTarget(null);
-            }
+          void handleUpsertSingleDate(target, true).then(() => {
+            setOverwriteTarget(null);
           });
         }}
       />

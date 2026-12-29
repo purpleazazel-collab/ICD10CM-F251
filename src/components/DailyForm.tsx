@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import { Phone, Check } from 'lucide-react';
 import {
   BEHAVIOR_OPTIONS,
@@ -12,6 +13,7 @@ import {
   calculateCheckCount,
   calculateRawCheckCount,
   hasQuickTag,
+  normalizeEntry,
   setSleepNormal,
   toggleSleepIssue,
 } from '../utils/wellness';
@@ -30,84 +32,97 @@ interface DailyFormProps {
 }
 
 export function DailyForm({ entry, onChange }: DailyFormProps) {
+  const [draft, setDraft] = useState<DailyEntry>(() => normalizeEntry(entry));
+
+  // Explicit field synchronization whenever activeDate record updates via download, overwrite, import, or date switch
+  useEffect(() => {
+    setDraft(normalizeEntry(entry));
+  }, [entry]);
+
+  const commit = (next: DailyEntry) => {
+    const normalized = normalizeEntry(next);
+    setDraft(normalized);
+    onChange(normalized);
+  };
+
   const updateMood = (mood: MoodType) => {
-    onChange({ ...entry, mood });
+    commit({ ...draft, mood });
   };
 
   const toggleBehavior = (key: BehaviorKey) => {
-    const prev = entry.behaviors[key];
-    onChange({
-      ...entry,
+    const prev = draft.behaviors[key];
+    commit({
+      ...draft,
       behaviors: {
-        ...entry.behaviors,
+        ...draft.behaviors,
         [key]: { ...prev, checked: !prev.checked },
       },
     });
   };
 
   const updateBehaviorNote = (key: BehaviorKey, note: string) => {
-    const prev = entry.behaviors[key];
-    onChange({
-      ...entry,
+    const prev = draft.behaviors[key];
+    commit({
+      ...draft,
       behaviors: {
-        ...entry.behaviors,
+        ...draft.behaviors,
         [key]: { ...prev, note },
       },
     });
   };
 
   const applyQuickTag = (key: BehaviorKey, tag: string) => {
-    const prev = entry.behaviors[key];
+    const prev = draft.behaviors[key];
     const nextNote = appendQuickTag(prev.note, tag);
-    onChange({
-      ...entry,
+    commit({
+      ...draft,
       behaviors: {
-        ...entry.behaviors,
+        ...draft.behaviors,
         [key]: { ...prev, checked: true, note: nextNote },
       },
     });
   };
 
   const toggleExercised = () => {
-    onChange({ ...entry, exercised: !entry.exercised });
+    commit({ ...draft, exercised: !draft.exercised });
   };
 
-  const rawCheckCount = calculateRawCheckCount(entry);
-  const finalCheckCount = calculateCheckCount(entry);
+  const rawCheckCount = calculateRawCheckCount(draft);
+  const finalCheckCount = calculateCheckCount(draft);
 
   const updateBehaviorAmount = (amount: string) => {
-    onChange({
-      ...entry,
+    commit({
+      ...draft,
       behaviors: {
-        ...entry.behaviors,
-        spending: { ...entry.behaviors.spending, amount },
+        ...draft.behaviors,
+        spending: { ...draft.behaviors.spending, amount },
       },
     });
   };
 
   const handleSleepNormal = () => {
-    onChange({
-      ...entry,
-      sleep: setSleepNormal(entry.sleep),
+    commit({
+      ...draft,
+      sleep: setSleepNormal(draft.sleep),
     });
   };
 
   const handleToggleSleepIssue = (issue: SleepIssueKey) => {
-    onChange({
-      ...entry,
-      sleep: toggleSleepIssue(entry.sleep, issue),
+    commit({
+      ...draft,
+      sleep: toggleSleepIssue(draft.sleep, issue),
     });
   };
 
   const handleSleepHours = (raw: string) => {
     if (raw === '') {
-      onChange({ ...entry, sleep: { ...entry.sleep, hours: null } });
+      commit({ ...draft, sleep: { ...draft.sleep, hours: null } });
       return;
     }
     const parsed = Number(raw);
     if (Number.isFinite(parsed)) {
       const clamped = Math.max(0, Math.min(24, Math.round(parsed * 2) / 2));
-      onChange({ ...entry, sleep: { ...entry.sleep, hours: clamped } });
+      commit({ ...draft, sleep: { ...draft.sleep, hours: clamped } });
     }
   };
 
@@ -127,7 +142,7 @@ export function DailyForm({ entry, onChange }: DailyFormProps) {
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3" role="radiogroup" aria-labelledby="mood-heading">
           {MOOD_OPTIONS.map((opt) => {
-            const active = entry.mood === opt.value;
+            const active = draft.mood === opt.value;
             const styleMap: Record<MoodType, string> = {
               normal: active
                 ? 'bg-[#DCEFFA] border-[#6BB8E2] text-[#1E5878]'
@@ -164,21 +179,21 @@ export function DailyForm({ entry, onChange }: DailyFormProps) {
         <div className="mt-3.5 pt-3.5 border-t border-dashed border-[#EADBC8] flex flex-wrap items-center gap-x-3 gap-y-2">
           <button
             type="button"
-            aria-pressed={entry.moodHeadacheImpact}
+            aria-pressed={draft.moodHeadacheImpact}
             data-testid="toggle-mood-headache-impact"
             onClick={() =>
-              onChange({
-                ...entry,
-                moodHeadacheImpact: !entry.moodHeadacheImpact,
+              commit({
+                ...draft,
+                moodHeadacheImpact: !draft.moodHeadacheImpact,
               })
             }
             className={`btn-bouncy min-h-[40px] px-3.5 py-1.5 rounded-full border-2 text-sm font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
-              entry.moodHeadacheImpact
+              draft.moodHeadacheImpact
                 ? 'bg-[#FFE2C7] border-[#E89652] text-[#8E430F] shadow-[0_2px_0_rgba(142,67,15,0.2)]'
                 : 'bg-[#FAF4EC] border-[#E5D3BC] text-[#5C4B3B] hover:border-[#D4BE9F]'
             }`}
           >
-            {entry.moodHeadacheImpact ? (
+            {draft.moodHeadacheImpact ? (
               <Check className="w-4 h-4 shrink-0" aria-hidden="true" />
             ) : (
               <span
@@ -194,7 +209,7 @@ export function DailyForm({ entry, onChange }: DailyFormProps) {
         </div>
 
         {/* Gentle crisis care reminder card */}
-        {entry.mood === 'crisis' && (
+        {draft.mood === 'crisis' && (
           <div
             role="alert"
             className="animate-pop-in mt-4 p-4 sm:p-5 rounded-2xl bg-[#FFF0F4] border-2 border-[#F4A6BB] space-y-3"
@@ -228,8 +243,8 @@ export function DailyForm({ entry, onChange }: DailyFormProps) {
               <textarea
                 id="mood-trigger-input"
                 rows={2}
-                value={entry.moodTrigger}
-                onChange={(e) => onChange({ ...entry, moodTrigger: e.target.value })}
+                value={draft.moodTrigger}
+                onChange={(e) => commit({ ...draft, moodTrigger: e.target.value })}
                 placeholder="如果想記錄下來，可以簡單寫下剛才發生了什麼事……"
                 className="w-full rounded-xl bg-[#FFFDFA] border-2 border-[#F0C2CE] px-3.5 py-2.5 text-sm text-[#5C4B3B] placeholder:text-[#A58E80] focus:border-[#D95378] focus:outline-none resize-y"
               />
@@ -252,7 +267,7 @@ export function DailyForm({ entry, onChange }: DailyFormProps) {
 
         <div className="divide-y divide-[#F0E4D6]">
           {BEHAVIOR_OPTIONS.map((opt) => {
-            const item = entry.behaviors[opt.key];
+            const item = draft.behaviors[opt.key];
             const noteId = `behavior-note-${opt.key}`;
             return (
               <div key={opt.key} className="py-3.5 first:pt-1 last:pb-1">
@@ -379,10 +394,10 @@ export function DailyForm({ entry, onChange }: DailyFormProps) {
           <button
             type="button"
             role="radio"
-            aria-checked={entry.sleep.normal}
+            aria-checked={draft.sleep.normal}
             onClick={handleSleepNormal}
             className={`btn-bouncy choice-lip min-h-[54px] px-3 py-2.5 rounded-2xl border-2 text-center flex flex-col items-center justify-center ${
-              entry.sleep.normal
+              draft.sleep.normal
                 ? 'bg-[#D1F1E1] border-[#6CC499] text-[#1D5E40]'
                 : 'bg-[#FFFDF9] border-[#EADBC8] text-[#5C4B3B] hover:border-[#A9DFC4]'
             }`}
@@ -392,7 +407,7 @@ export function DailyForm({ entry, onChange }: DailyFormProps) {
           </button>
 
           {SLEEP_ISSUE_OPTIONS.map((opt) => {
-            const checked = !entry.sleep.normal && entry.sleep.issues[opt.key];
+            const checked = !draft.sleep.normal && draft.sleep.issues[opt.key];
             return (
               <button
                 key={opt.key}
@@ -427,7 +442,7 @@ export function DailyForm({ entry, onChange }: DailyFormProps) {
                 max="24"
                 step="0.5"
                 aria-label="睡眠時數"
-                value={entry.sleep.hours ?? ''}
+                value={draft.sleep.hours ?? ''}
                 onChange={(e) => handleSleepHours(e.target.value)}
                 className="w-20 min-h-[40px] rounded-xl bg-[#FAF4EC] border border-[#E5D3BC] px-2.5 py-1 text-center font-bold text-sm text-[#5C4B3B] tabular-nums focus:bg-[#FFFDFA] focus:border-[#6AB3DA] focus:outline-none"
               />
@@ -441,7 +456,7 @@ export function DailyForm({ entry, onChange }: DailyFormProps) {
             min="0"
             max="16"
             step="0.5"
-            value={entry.sleep.hours ?? 7}
+            value={draft.sleep.hours ?? 7}
             onChange={(e) => handleSleepHours(e.target.value)}
             className="sleep-slider w-full"
           />
@@ -473,18 +488,18 @@ export function DailyForm({ entry, onChange }: DailyFormProps) {
           <button
             type="button"
             role="checkbox"
-            aria-checked={entry.exercised}
+            aria-checked={draft.exercised}
             data-testid="exercise-toggle"
             onClick={toggleExercised}
             className={`btn-bouncy choice-lip min-h-[50px] px-4 py-2.5 rounded-2xl border-2 text-sm font-bold inline-flex items-center gap-2.5 whitespace-nowrap shrink-0 ${
-              entry.exercised
+              draft.exercised
                 ? 'bg-[#D1F1E1] border-[#6CC499] text-[#1D5E40]'
                 : 'bg-[#FFFDF9] border-[#EADBC8] text-[#5C4B3B] hover:border-[#A9DFC4]'
             }`}
           >
             <span
               className={`w-6 h-6 rounded-lg border-2 flex items-center justify-center shrink-0 ${
-                entry.exercised
+                draft.exercised
                   ? 'bg-[#FFFDFA] border-[#5BB68B] text-[#1D5E40]'
                   : 'bg-[#FAF4EC] border-[#DEC9B1] text-transparent'
               }`}
@@ -496,7 +511,7 @@ export function DailyForm({ entry, onChange }: DailyFormProps) {
           </button>
         </div>
 
-        {entry.exercised && (
+        {draft.exercised && (
           <p
             data-testid="exercise-offset-note"
             className="animate-pop-in mt-3 pt-3 border-t border-dashed border-[#CBE9D8] text-xs sm:text-sm font-bold text-[#236B4A] tabular-nums"
@@ -522,7 +537,7 @@ export function DailyForm({ entry, onChange }: DailyFormProps) {
           <p className="text-sm font-bold text-[#5C4B3B] mb-2.5">今日是否按時服藥</p>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5" role="radiogroup" aria-label="今日是否按時服藥">
             {MEDICATION_OPTIONS.map((opt) => {
-              const active = entry.medication === opt.value;
+              const active = draft.medication === opt.value;
               const styleMap = {
                 onTime: active
                   ? 'bg-[#D1F1E1] border-[#6CC499] text-[#1D5E40]'
@@ -542,8 +557,8 @@ export function DailyForm({ entry, onChange }: DailyFormProps) {
                   role="radio"
                   aria-checked={active}
                   onClick={() =>
-                    onChange({
-                      ...entry,
+                    commit({
+                      ...draft,
                       medication: active ? 'unset' : opt.value,
                     })
                   }
@@ -563,8 +578,8 @@ export function DailyForm({ entry, onChange }: DailyFormProps) {
           <textarea
             id="daily-notes-input"
             rows={3}
-            value={entry.notes}
-            onChange={(e) => onChange({ ...entry, notes: e.target.value })}
+            value={draft.notes}
+            onChange={(e) => commit({ ...draft, notes: e.target.value })}
             placeholder="例如：今天下午有點頭痛、最近白天容易緊張、下次想問藥量能否微調……"
             className="w-full rounded-xl bg-[#FAF4EC] border border-[#E5D3BC] px-3.5 py-2.5 text-sm text-[#5C4B3B] placeholder:text-[#A48F7C] focus:bg-[#FFFDFA] focus:border-[#74BA99] focus:outline-none resize-y"
           />
