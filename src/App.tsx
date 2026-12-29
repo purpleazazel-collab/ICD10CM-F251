@@ -305,7 +305,8 @@ export default function App() {
         settings.gasWebAppUrl,
         stamped,
         settings.gasToken,
-        overwrite
+        overwrite,
+        preRead.records ?? {}
       );
       setSyncing(false);
 

@@ -258,15 +258,16 @@ export async function fetchCloudRecordsFromGas(
 }
 
 /**
- * Push a SINGLE date entry to GAS for date-level merge via POST text/plain.
- * Never overwrites other unmodified dates on mind_tracker_records.json.
- * body: { action: "upsert_record", date, record, overwrite }
+ * Push a SINGLE date entry merged with existing cloud records via POST text/plain.
+ * Always sends action: "sync_records" with records map (and zero filename field)
+ * so GAS doPost never falls through to its weekly .md upload branch.
  */
 export async function pushSingleRecordToGas(
   url: string,
   entry: DailyEntry,
   token: string,
-  overwrite = false
+  overwrite = false,
+  existingCloudRecords: RecordsMap = {}
 ): Promise<RecordsSyncApiResponse> {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(entry.date)) {
     return { ok: false, message: '日期格式不正確，無法上傳單筆紀錄。' };
@@ -277,11 +278,16 @@ export async function pushSingleRecordToGas(
     return { ok: false, message: check.message };
   }
 
+  const mergedRecords: RecordsMap = {
+    ...existingCloudRecords,
+    [entry.date]: entry,
+  };
+
   const trimmedToken = token.trim();
   const payload = JSON.stringify({
-    action: 'upsert_record',
+    action: 'sync_records',
+    records: mergedRecords,
     date: entry.date,
-    record: entry,
     overwrite,
     ...(trimmedToken ? { token: trimmedToken } : {}),
   });

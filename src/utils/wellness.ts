@@ -965,6 +965,19 @@ export function parseRecordsSyncResponse(raw: unknown): RecordsSyncApiResponse {
     };
   }
 
+  // 偵測 POST 誤走到 GAS 的週報上傳分支（如 action: "updated" 或回傳 filename *.md 且沒有 records）
+  if (
+    !hasValidRecordsObject &&
+    (obj.action === 'updated' ||
+      (typeof obj.filename === 'string' && obj.filename.trim().length > 0))
+  ) {
+    const fname = typeof obj.filename === 'string' ? `（${obj.filename}）` : '';
+    return {
+      ok: false,
+      message: `上傳請求走到了 GAS 的週報上傳（upload_weekly_md）${fname}，未執行 sync_records；請確認 GAS doPost 已正確分流 action === "sync_records"`,
+    };
+  }
+
   // 明確錯誤回應優先攔截
   const isExplicitError =
     obj.status === 'error' ||

@@ -585,6 +585,18 @@ test('parseRecordsSyncResponse detects latestFilename weekly status endpoint and
   assert.equal(snippet.length, 121); // 120 chars + ellipsis
 });
 
+test('parseRecordsSyncResponse distinguishes weekly upload response from empty/malformed records error', () => {
+  const weeklyUploadResp = parseRecordsSyncResponse({
+    status: 'ok',
+    action: 'updated',
+    filename: '身心紀錄週報_2026-12-29.md',
+  });
+  assert.equal(weeklyUploadResp.ok, false);
+  assert.match(weeklyUploadResp.message ?? '', /upload_weekly_md/);
+  assert.match(weeklyUploadResp.message ?? '', /sync_records/);
+  assert.doesNotMatch(weeklyUploadResp.message ?? '', /雲端紀錄內容為空或格式異常/);
+});
+
 test('validateCloudDownloadRecords prevents wiping local data when cloud fails or returns empty', () => {
   const local = createSeedRecords('2026-12-29');
 
