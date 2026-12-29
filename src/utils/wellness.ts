@@ -941,11 +941,29 @@ export function upsertSingleRecord(
   };
 }
 
+export function formatResponseSnippet(rawText: string, maxLen = 120): string {
+  const normalized = rawText.replace(/\s+/g, ' ').trim();
+  if (!normalized) return '';
+  return normalized.length > maxLen ? `${normalized.slice(0, maxLen)}…` : normalized;
+}
+
 export function parseRecordsSyncResponse(raw: unknown): RecordsSyncApiResponse {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { ok: false, message: '雲端回傳格式錯誤或為空，已保留本機資料。' };
   }
   const obj = raw as Record<string, unknown>;
+
+  // 偵測誤打到週報狀態端點（包含 latestFilename 且沒有 records）
+  const hasValidRecordsObject =
+    Boolean(obj.records) &&
+    typeof obj.records === 'object' &&
+    !Array.isArray(obj.records);
+  if ('latestFilename' in obj && obj.latestFilename !== undefined && !hasValidRecordsObject) {
+    return {
+      ok: false,
+      message: '打到週報狀態端點，未帶 get_records',
+    };
+  }
 
   // 明確錯誤回應優先攔截
   const isExplicitError =
@@ -965,11 +983,7 @@ export function parseRecordsSyncResponse(raw: unknown): RecordsSyncApiResponse {
   }
 
   // 防呆 1：禁止 null、undefined、陣列或非物件結構覆蓋本機資料
-  if (
-    !obj.records ||
-    typeof obj.records !== 'object' ||
-    Array.isArray(obj.records)
-  ) {
+  if (!hasValidRecordsObject) {
     return {
       ok: false,
       message: '雲端紀錄內容為空或格式異常，已保留本機資料。',

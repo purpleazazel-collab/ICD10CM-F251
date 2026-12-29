@@ -13,6 +13,7 @@ import {
   canUploadRecords,
   createEmptyEntry,
   createSeedRecords,
+  formatResponseSnippet,
   getLightInfo,
   getSundayKey,
   isPlaceholderGasUrl,
@@ -551,6 +552,37 @@ test('parseRecordsSyncResponse accepts { updatedAt, records } without status/ok 
     }).ok,
     false
   );
+});
+
+test('parseRecordsSyncResponse detects latestFilename weekly status endpoint and accepts get_records contract', () => {
+  const wrongEndpoint = parseRecordsSyncResponse({
+    status: 'ok',
+    latestFilename: '身心紀錄週報_2026-12-22_至_2026-12-28.md',
+    fileCount: 3,
+  });
+  assert.equal(wrongEndpoint.ok, false);
+  assert.equal(wrongEndpoint.message, '打到週報狀態端點，未帶 get_records');
+
+  const exactContract = parseRecordsSyncResponse({
+    status: 'ok',
+    action: 'get_records',
+    records: {
+      '2026-12-29': {
+        ...createEmptyEntry('2026-12-29'),
+        mood: 'normal',
+        notes: 'ok',
+        updatedAt: '2026-12-29T09:00:00.000Z',
+      },
+    },
+    updatedAt: '2026-12-29T09:00:00.000Z',
+  });
+  assert.equal(exactContract.ok, true);
+  assert.equal(Object.keys(exactContract.records ?? {}).length, 1);
+
+  const longText = `  <html>\n<body>${'A'.repeat(200)}</body></html>  `;
+  const snippet = formatResponseSnippet(longText, 120);
+  assert.ok(snippet.startsWith('<html> <body>'));
+  assert.equal(snippet.length, 121); // 120 chars + ellipsis
 });
 
 test('validateCloudDownloadRecords prevents wiping local data when cloud fails or returns empty', () => {

@@ -12,6 +12,7 @@ import {
   buildGasRecordsGetUrl,
   canUploadRecords,
   createSeedRecords,
+  formatResponseSnippet,
   getLocalDateString,
   isPlaceholderGasUrl,
   isValidEntry,
@@ -185,6 +186,50 @@ export async function uploadReportToGas(
   }
 }
 
+async function parseGasJsonResponse(
+  res: Response,
+  actionLabel: string
+): Promise<RecordsSyncApiResponse> {
+  const rawText = await res.text();
+  const snippet = formatResponseSnippet(rawText, 120);
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      message: `${actionLabel}失敗（HTTP ${res.status}）${snippet ? `：${snippet}` : ''}`,
+    };
+  }
+
+  if (!rawText.trim()) {
+    return {
+      ok: false,
+      message: `${actionLabel}失敗：雲端回傳為空（HTTP ${res.status}）`,
+    };
+  }
+
+  let data: unknown;
+  try {
+    data = JSON.parse(rawText) as unknown;
+  } catch {
+    return {
+      ok: false,
+      message: `${actionLabel}失敗：雲端回傳非 JSON 格式（HTTP ${res.status}）：${snippet}`,
+    };
+  }
+
+  const parsed = parseRecordsSyncResponse(data);
+  if (!parsed.ok) {
+    const baseMsg = parsed.message ?? '格式異常，已保留本機資料。';
+    const detail = snippet ? `，回應前 120 字：${snippet}` : '';
+    return {
+      ok: false,
+      message: `${baseMsg}（HTTP ${res.status}${detail}）`,
+    };
+  }
+
+  return parsed;
+}
+
 /**
  * Pull remote daily records JSON via GET ?action=get_records&t=${Date.now()}
  */
@@ -205,14 +250,10 @@ export async function fetchCloudRecordsFromGas(
       cache: 'no-store',
     });
 
-    if (!res.ok) {
-      return { ok: false, message: `拉取雲端紀錄失敗（狀態碼 ${res.status}）。` };
-    }
-
-    const data = (await res.json()) as unknown;
-    return parseRecordsSyncResponse(data);
-  } catch {
-    return { ok: false, message: '離線或無法連線至雲端，暫時使用本機快取。' };
+    return await parseGasJsonResponse(res, '從雲端讀取');
+  } catch (err) {
+    const reason = err instanceof Error && err.message ? err.message : '網路連線失敗或受 CORS 限制';
+    return { ok: false, message: `無法連線至雲端（${reason}），已保留本機資料。` };
   }
 }
 
@@ -254,14 +295,10 @@ export async function pushSingleRecordToGas(
       body: payload,
     });
 
-    if (!res.ok) {
-      return { ok: false, message: `上傳單日紀錄失敗（狀態碼 ${res.status}）。` };
-    }
-
-    const data = (await res.json()) as unknown;
-    return parseRecordsSyncResponse(data);
-  } catch {
-    return { ok: false, message: '網路連線異常或無法連線至雲端，資料已安全保留於本機。' };
+    return await parseGasJsonResponse(res, '上傳單日紀錄');
+  } catch (err) {
+    const reason = err instanceof Error && err.message ? err.message : '網路連線異常';
+    return { ok: false, message: `上傳單日紀錄失敗（${reason}），資料已安全保留於本機。` };
   }
 }
 
@@ -301,14 +338,10 @@ export async function pushSyncRecordsToGas(
       body: payload,
     });
 
-    if (!res.ok) {
-      return { ok: false, message: `上傳至雲端失敗（狀態碼 ${res.status}）。` };
-    }
-
-    const data = (await res.json()) as unknown;
-    return parseRecordsSyncResponse(data);
-  } catch {
-    return { ok: false, message: '離線或無法連線至雲端，資料已安全保留於本機。' };
+    return await parseGasJsonResponse(res, '上傳至雲端');
+  } catch (err) {
+    const reason = err instanceof Error && err.message ? err.message : '網路連線異常';
+    return { ok: false, message: `上傳至雲端失敗（${reason}），資料已安全保留於本機。` };
   }
 }
 
@@ -495,6 +528,7 @@ function doGet(e) {
     var records = readRecordsFile_(folder);
     return jsonOut_({
       status: 'ok',
+      action: 'get_records',
       records: records,
       updatedAt: props.getProperty('LAST_SYNC_AT') || null
     });

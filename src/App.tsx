@@ -200,7 +200,7 @@ export default function App() {
     [settings.gasWebAppUrl, settings.gasToken]
   );
 
-  // Safe single-direction Upload (merge by date, never wipe cloud with empty data)
+  // Safe single-direction Upload (pre-reads ?action=get_records&t=... then merges by YYYY-MM-DD)
   const handleUploadCloud = useCallback(
     async (overrideUrl?: string, overrideToken?: string): Promise<{ ok: boolean; message: string }> => {
       const uploadGuard = canUploadRecords(recordsRef.current);
@@ -217,7 +217,26 @@ export default function App() {
       setSyncStatus('uploading');
       setSyncBanner(null);
 
-      const res = await pushSyncRecordsToGas(targetUrl, recordsRef.current, targetToken);
+      // 上傳前先讀取雲端現有紀錄，確保以 YYYY-MM-DD 單位合併並偵測端點是否正確
+      const preRead = await fetchCloudRecordsFromGas(targetUrl, targetToken);
+      if (!preRead.ok) {
+        setSyncing(false);
+        setSyncStatus('offline');
+        const err = {
+          ok: false,
+          message: `上傳前讀取失敗，已中止上傳並保留本機資料：${preRead.message ?? '格式異常'}`,
+        };
+        setSyncBanner(err);
+        return err;
+      }
+
+      const remoteBefore = preRead.records ?? {};
+      const payloadToPush =
+        Object.keys(remoteBefore).length > 0
+          ? mergeRecordsByDate(recordsRef.current, remoteBefore).merged
+          : recordsRef.current;
+
+      const res = await pushSyncRecordsToGas(targetUrl, payloadToPush, targetToken);
       setSyncing(false);
 
       if (!res.ok) {
@@ -230,8 +249,8 @@ export default function App() {
       // Apply safe date-level merge with returned cloud records
       const merged =
         res.records && Object.keys(res.records).length > 0
-          ? mergeRecordsByDate(recordsRef.current, res.records).merged
-          : recordsRef.current;
+          ? mergeRecordsByDate(payloadToPush, res.records).merged
+          : payloadToPush;
       setRecords(merged);
       saveRecords(merged);
       setDirtyDates({});
@@ -249,7 +268,7 @@ export default function App() {
 
       const okResult = {
         ok: true,
-        message: `已安全上傳並按日期合併 ${uploadGuard.count} 天紀錄（雲端其他日期已完整保留）。`,
+        message: `已安全上傳並按日期合併 ${Object.keys(merged).length} 天紀錄（雲端其他日期已完整保留）。`,
       };
       setSyncBanner(okResult);
       return okResult;
@@ -257,7 +276,7 @@ export default function App() {
     [settings.gasWebAppUrl, settings.gasToken]
   );
 
-  // Single-date merge upload helper (used by "僅上傳當日內容" and confirmed "上傳並覆蓋舊檔案")
+  // Single-date merge upload helper (pre-reads ?action=get_records&t=... then updates only this YYYY-MM-DD)
   const handleUpsertSingleDate = useCallback(
     async (targetEntry: DailyEntry, overwrite: boolean): Promise<{ ok: boolean; message: string }> => {
       const stamped: DailyEntry = {
@@ -268,6 +287,19 @@ export default function App() {
       setSyncing(true);
       setSyncStatus('uploading');
       setSyncBanner(null);
+
+      // 上傳前先讀取雲端現有紀錄，確認端點正確且不覆蓋其他日期
+      const preRead = await fetchCloudRecordsFromGas(settings.gasWebAppUrl, settings.gasToken);
+      if (!preRead.ok) {
+        setSyncing(false);
+        setSyncStatus('offline');
+        const err = {
+          ok: false,
+          message: `上傳前讀取失敗，已中止上傳並保留本機資料：${preRead.message ?? '格式異常'}`,
+        };
+        setSyncBanner(err);
+        return err;
+      }
 
       const res = await pushSingleRecordToGas(
         settings.gasWebAppUrl,
@@ -288,7 +320,11 @@ export default function App() {
       }
 
       setRecords((prev) => {
-        const nextLocal = upsertSingleRecord(prev, stamped);
+        const withRemote =
+          preRead.records && Object.keys(preRead.records).length > 0
+            ? mergeRecordsByDate(prev, preRead.records).merged
+            : prev;
+        const nextLocal = upsertSingleRecord(withRemote, stamped);
         const merged =
           res.records && Object.keys(res.records).length > 0
             ? mergeRecordsByDate(nextLocal, res.records).merged
