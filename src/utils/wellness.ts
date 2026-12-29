@@ -889,11 +889,19 @@ export interface RecordsSyncApiResponse {
 }
 
 export function normalizeRecordsMap(raw: unknown): RecordsMap {
-  if (!raw || typeof raw !== 'object') return {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const valid: RecordsMap = {};
   for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
-    if (/^\d{4}-\d{2}-\d{2}$/.test(key) && isValidEntry(val)) {
-      valid[key] = normalizeEntry({ ...val, date: key });
+    if (
+      /^\d{4}-\d{2}-\d{2}$/.test(key) &&
+      val &&
+      typeof val === 'object' &&
+      !Array.isArray(val)
+    ) {
+      valid[key] = normalizeEntry({
+        ...(val as Partial<DailyEntry>),
+        date: key,
+      });
     }
   }
   return valid;
@@ -938,8 +946,13 @@ export function parseRecordsSyncResponse(raw: unknown): RecordsSyncApiResponse {
     return { ok: false, message: '雲端回傳格式錯誤或為空，已保留本機資料。' };
   }
   const obj = raw as Record<string, unknown>;
-  const isSuccess = obj.status === 'ok' || obj.ok === true;
-  if (!isSuccess) {
+
+  // 明確錯誤回應優先攔截
+  const isExplicitError =
+    obj.status === 'error' ||
+    obj.ok === false ||
+    (typeof obj.error === 'string' && obj.error.trim().length > 0);
+  if (isExplicitError) {
     return {
       ok: false,
       message:
@@ -957,6 +970,17 @@ export function parseRecordsSyncResponse(raw: unknown): RecordsSyncApiResponse {
     typeof obj.records !== 'object' ||
     Array.isArray(obj.records)
   ) {
+    return {
+      ok: false,
+      message: '雲端紀錄內容為空或格式異常，已保留本機資料。',
+    };
+  }
+
+  const rawRecordKeys = Object.keys(obj.records as Record<string, unknown>);
+  const isExplicitOk = obj.status === 'ok' || obj.ok === true;
+
+  // 相容 { updatedAt, records: { "YYYY-MM-DD": {...} } }（即使未帶 status / ok 欄位，只要 records 是非空物件即視為合法）
+  if (!isExplicitOk && rawRecordKeys.length === 0) {
     return {
       ok: false,
       message: '雲端紀錄內容為空或格式異常，已保留本機資料。',

@@ -516,6 +516,43 @@ test('parseRecordsSyncResponse rejects null, array, or empty-array records paylo
   assert.equal(parseRecordsSyncResponse([]).ok, false);
 });
 
+test('parseRecordsSyncResponse accepts { updatedAt, records } without status/ok when records is non-empty', () => {
+  const parsed = parseRecordsSyncResponse({
+    updatedAt: '2026-12-29T08:30:00.000Z',
+    records: {
+      '2026-12-29': {
+        mood: 'low',
+        notes: '今天有點累',
+      },
+      '2026-12-28': {
+        ...createEmptyEntry('2026-12-28'),
+        exercised: true,
+      },
+    },
+  });
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.updatedAt, '2026-12-29T08:30:00.000Z');
+  assert.deepEqual(Object.keys(parsed.records ?? {}).sort(), ['2026-12-28', '2026-12-29']);
+  assert.equal(parsed.records?.['2026-12-29'].date, '2026-12-29');
+  assert.equal(parsed.records?.['2026-12-29'].mood, 'low');
+  assert.equal(parsed.records?.['2026-12-29'].updatedAt, LEGACY_UPDATED_AT);
+
+  // Empty records without status/ok is still rejected (anti-wipe)
+  assert.equal(
+    parseRecordsSyncResponse({ updatedAt: '2026-12-29T08:30:00.000Z', records: {} }).ok,
+    false
+  );
+  // Explicit error is still rejected even if records is present
+  assert.equal(
+    parseRecordsSyncResponse({
+      status: 'error',
+      error: 'bad token',
+      records: { '2026-12-29': createEmptyEntry('2026-12-29') },
+    }).ok,
+    false
+  );
+});
+
 test('validateCloudDownloadRecords prevents wiping local data when cloud fails or returns empty', () => {
   const local = createSeedRecords('2026-12-29');
 
