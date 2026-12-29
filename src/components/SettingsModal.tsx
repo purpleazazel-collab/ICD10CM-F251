@@ -7,7 +7,6 @@ import {
   Download,
   Eye,
   EyeOff,
-  RefreshCw,
   Trash2,
   Upload,
   X,
@@ -15,12 +14,17 @@ import {
 import {
   AppSettings,
   RecordsMap,
+  isPlaceholderGasUrl,
   maskGasUrl,
   validateBackupPayload,
 } from '../utils/wellness';
-import { APPS_SCRIPT_SAMPLE, downloadTextFile } from '../utils/storage';
+import {
+  APPS_SCRIPT_SAMPLE,
+  DEFAULT_GAS_URL,
+  downloadTextFile,
+} from '../utils/storage';
 
-export type SyncStatus = 'idle' | 'syncing' | 'synced' | 'offline';
+export type SyncStatus = 'idle' | 'downloading' | 'uploading' | 'synced' | 'offline';
 
 interface SettingsModalProps {
   open: boolean;
@@ -30,8 +34,8 @@ interface SettingsModalProps {
   records: RecordsMap;
   onImportBackup: (records: RecordsMap, settings?: Partial<AppSettings>) => void;
   onClearAllRecords: () => void;
-  onSyncCloud: (overrideUrl?: string, overrideToken?: string) => Promise<{ ok: boolean; message: string }>;
-  onBidirectionalSync: (overrideUrl?: string, overrideToken?: string) => Promise<{ ok: boolean; message: string }>;
+  onDownloadCloud: (overrideUrl?: string, overrideToken?: string) => Promise<{ ok: boolean; message: string }>;
+  onUploadCloud: (overrideUrl?: string, overrideToken?: string) => Promise<{ ok: boolean; message: string }>;
   syncing: boolean;
   syncStatus: SyncStatus;
 }
@@ -44,8 +48,8 @@ export function SettingsModal({
   records,
   onImportBackup,
   onClearAllRecords,
-  onSyncCloud,
-  onBidirectionalSync,
+  onDownloadCloud,
+  onUploadCloud,
   syncing,
   syncStatus,
 }: SettingsModalProps) {
@@ -105,15 +109,15 @@ export function SettingsModal({
     setTimeout(() => setSavedToast(false), 2000);
   };
 
-  const handleBidirectionalSyncClick = async () => {
+  const handleDownloadClick = async () => {
     setSyncNotice(null);
-    const result = await onBidirectionalSync(urlInput.trim(), tokenInput.trim());
+    const result = await onDownloadCloud(urlInput.trim(), tokenInput.trim());
     setSyncNotice(result);
   };
 
-  const handlePullCloud = async () => {
+  const handleUploadClick = async () => {
     setSyncNotice(null);
-    const result = await onSyncCloud(urlInput.trim(), tokenInput.trim());
+    const result = await onUploadCloud(urlInput.trim(), tokenInput.trim());
     setSyncNotice(result);
   };
 
@@ -210,21 +214,27 @@ export function SettingsModal({
       label: '尚未同步',
       className: 'bg-[#F5EBDE] text-[#7E6B58] border-[#E5D3BC]',
     },
-    syncing: {
-      label: '同步中',
+    downloading: {
+      label: '讀取雲端中',
       className: 'bg-[#DCEFFA] text-[#235F80] border-[#8DC9EA]',
+    },
+    uploading: {
+      label: '上傳雲端中',
+      className: 'bg-[#E8F8F0] text-[#236B4A] border-[#96DAB8]',
     },
     synced: {
       label: '已同步',
       className: 'bg-[#E8F8F0] text-[#236B4A] border-[#96DAB8]',
     },
     offline: {
-      label: '離線模式使用本機快取',
+      label: '保留本機資料（離線或讀取失敗）',
       className: 'bg-[#FFF0E2] text-[#964912] border-[#F0C195]',
     },
   };
 
   const hasSavedUrl = Boolean(urlInput.trim());
+  const hasDefaultUrl = !isPlaceholderGasUrl(DEFAULT_GAS_URL);
+  const localRecordCount = Object.keys(records).length;
 
   return (
     <div
@@ -392,17 +402,26 @@ export function SettingsModal({
               </button>
             </div>
 
-            {/* Cross-device bidirectional sync summary */}
+            {/* Safe single-direction Download / Upload controls */}
             <div className="rounded-2xl bg-[#FAF4EC] border border-[#E5D3BC] p-3.5 space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <p className="text-sm font-bold text-[#5C4B3B]">跨裝置紀錄雙向同步（按日期合併）</p>
+                  <p className="text-sm font-bold text-[#5C4B3B]">
+                    單向雲端讀寫（防洗白合併模式）
+                  </p>
                   <p
                     data-testid="settings-last-synced"
                     className="text-xs text-[#7E6B58] mt-0.5 tabular-nums"
                   >
                     上次同步時間：{formattedLastSynced}
                   </p>
+                  {!hasSavedUrl && (
+                    <p className="text-xs text-[#7E6B58] mt-0.5">
+                      {hasDefaultUrl
+                        ? '目前將自動使用預設的 DEFAULT_GAS_URL（適合手機與無痕視窗）'
+                        : '留白時會自動讀取 storage.ts 中的 DEFAULT_GAS_URL 預設網址'}
+                    </p>
+                  )}
                 </div>
                 <span
                   data-testid="settings-sync-status"
@@ -411,18 +430,40 @@ export function SettingsModal({
                   {syncStatusMeta[syncStatus].label}
                 </span>
               </div>
-              <button
-                type="button"
-                disabled={syncing}
-                onClick={() => void handleBidirectionalSyncClick()}
-                className="btn-bouncy choice-lip w-full sm:w-auto min-h-[44px] px-4 py-2 rounded-2xl bg-[#DCEFFA] border-2 border-[#8DC9EA] text-[#235F80] font-bold text-sm inline-flex items-center justify-center gap-2 disabled:opacity-60"
-              >
-                <RefreshCw
-                  className={`w-4 h-4 ${syncing ? 'animate-spin' : ''}`}
-                  aria-hidden="true"
-                />
-                {syncing ? '雙向同步中……' : '立即雙向同步'}
-              </button>
+
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={syncing}
+                  onClick={() => void handleDownloadClick()}
+                  className="btn-bouncy choice-lip min-h-[44px] px-4 py-2 rounded-2xl bg-[#DCEFFA] border-2 border-[#8DC9EA] text-[#235F80] font-bold text-sm inline-flex items-center justify-center gap-2 disabled:opacity-60"
+                >
+                  <Download
+                    className={`w-4 h-4 ${syncStatus === 'downloading' ? 'animate-pulse' : ''}`}
+                    aria-hidden="true"
+                  />
+                  {syncStatus === 'downloading' ? '讀取中……' : '下載（從雲端讀取）'}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={syncing || localRecordCount === 0}
+                  onClick={() => void handleUploadClick()}
+                  className="btn-bouncy choice-lip min-h-[44px] px-4 py-2 rounded-2xl bg-[#B8E6D0] border-2 border-[#76C9A2] text-[#1E5C3E] font-bold text-sm inline-flex items-center justify-center gap-2 disabled:opacity-50"
+                >
+                  <Upload
+                    className={`w-4 h-4 ${syncStatus === 'uploading' ? 'animate-pulse' : ''}`}
+                    aria-hidden="true"
+                  />
+                  {syncStatus === 'uploading' ? '上傳中……' : '上傳（同步至雲端）'}
+                </button>
+              </div>
+
+              {localRecordCount === 0 && (
+                <p className="text-xs font-bold text-[#964912]">
+                  目前無任何資料可上傳（已停用上傳按鈕，避免空資料覆蓋雲端）
+                </p>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5 pt-1">
@@ -433,19 +474,6 @@ export function SettingsModal({
               >
                 {savedToast ? <Check className="w-4 h-4" aria-hidden="true" /> : null}
                 {savedToast ? '已儲存設定' : '儲存上傳設定'}
-              </button>
-
-              <button
-                type="button"
-                disabled={syncing}
-                onClick={() => void handlePullCloud()}
-                className="btn-bouncy choice-lip min-h-[44px] px-4 py-2 rounded-2xl bg-[#FFF0C2] border-2 border-[#E6C56B] text-[#6B5215] font-bold text-sm inline-flex items-center gap-2 disabled:opacity-60"
-              >
-                <RefreshCw
-                  className={`w-4 h-4 ${syncing ? 'animate-spin' : ''}`}
-                  aria-hidden="true"
-                />
-                {syncing ? '讀取中……' : '拉取雲端狀態／同步紀錄'}
               </button>
 
               <button
@@ -475,7 +503,7 @@ export function SettingsModal({
               <div className="animate-pop-in rounded-2xl bg-[#FAF4EC] border border-[#E5D3BC] p-3.5 space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <p className="text-xs font-bold text-[#5C4B3B]">
-                    支援 get_records（GET）、sync_records / upload_weekly_md（POST）
+                    mind_tracker_records.json · 支援 get_records、upsert_record（單日合併）、sync_records
                   </p>
                   <button
                     type="button"

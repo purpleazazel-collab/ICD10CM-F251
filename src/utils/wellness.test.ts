@@ -10,21 +10,26 @@ import {
   buildWeeklyReport,
   calculateCheckCount,
   calculateRawCheckCount,
+  canUploadRecords,
   createEmptyEntry,
   createSeedRecords,
   getLightInfo,
   getSundayKey,
+  isPlaceholderGasUrl,
   maskGasUrl,
   maybeAutoUploadWeeklyReport,
   mergeRecordsByDate,
   normalizeEntry,
   parseCloudSyncResponse,
   parseRecordsSyncResponse,
+  resolveEffectiveGasUrl,
   setSleepNormal,
   shouldAutoUploadWeekly,
   summarizeEntryBrief,
   toggleSleepIssue,
+  upsertSingleRecord,
   validateBackupPayload,
+  validateCloudDownloadRecords,
 } from './wellness';
 
 test('calculateCheckCount sums mood, behavior, and abnormal sleep while ignoring hours and medication', () => {
@@ -504,4 +509,77 @@ test('parseRecordsSyncResponse supports status ok contract and rejects invalid p
   const malformed = parseRecordsSyncResponse(null);
   assert.equal(malformed.ok, false);
 });
+
+test('parseRecordsSyncResponse rejects null, array, or empty-array records payload', () => {
+  assert.equal(parseRecordsSyncResponse({ status: 'ok', records: null }).ok, false);
+  assert.equal(parseRecordsSyncResponse({ status: 'ok', records: [] }).ok, false);
+  assert.equal(parseRecordsSyncResponse([]).ok, false);
+});
+
+test('validateCloudDownloadRecords prevents wiping local data when cloud fails or returns empty', () => {
+  const local = createSeedRecords('2026-12-29');
+
+  const emptyCloud = validateCloudDownloadRecords(local, { ok: true, records: {} });
+  assert.equal(emptyCloud.ok, false);
+  assert.match(emptyCloud.message, /避免洗白/);
+  assert.equal(emptyCloud.merged, undefined);
+
+  const failedCloud = validateCloudDownloadRecords(local, {
+    ok: false,
+    message: '連線逾時',
+  });
+  assert.equal(failedCloud.ok, false);
+  assert.match(failedCloud.message, /連線逾時/);
+
+  const validRemote = {
+    '2026-12-29': normalizeEntry({
+      ...createEmptyEntry('2026-12-29'),
+      mood: 'low',
+      updatedAt: '2026-12-29T10:00:00.000Z',
+    }),
+  };
+  const okMerge = validateCloudDownloadRecords(local, {
+    ok: true,
+    records: validRemote,
+  });
+  assert.equal(okMerge.ok, true);
+  assert.equal(Object.keys(okMerge.merged ?? {}).length, 7);
+});
+
+test('canUploadRecords blocks empty local records and upsertSingleRecord preserves other dates', () => {
+  const blocked = canUploadRecords({});
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.message, '目前無任何資料可上傳');
+
+  const existing = {
+    '2026-12-28': normalizeEntry({
+      ...createEmptyEntry('2026-12-28'),
+      notes: 'keep yesterday',
+      updatedAt: '2026-12-28T10:00:00.000Z',
+    }),
+  };
+  assert.equal(canUploadRecords(existing).ok, true);
+
+  const today = normalizeEntry({
+    ...createEmptyEntry('2026-12-29'),
+    notes: 'only today',
+    updatedAt: '2026-12-29T12:00:00.000Z',
+  });
+  const next = upsertSingleRecord(existing, today);
+  assert.equal(next['2026-12-28'].notes, 'keep yesterday');
+  assert.equal(next['2026-12-29'].notes, 'only today');
+});
+
+test('resolveEffectiveGasUrl falls back to default URL and ignores placeholder string', () => {
+  const placeholder = '[貼上你的 GAS /exec 網址]';
+  const validDefault = 'https://script.google.com/macros/s/default/exec';
+  const custom = 'https://script.google.com/macros/s/custom/exec';
+
+  assert.equal(isPlaceholderGasUrl(placeholder), true);
+  assert.equal(isPlaceholderGasUrl(validDefault), false);
+  assert.equal(resolveEffectiveGasUrl('', placeholder), '');
+  assert.equal(resolveEffectiveGasUrl('', validDefault), validDefault);
+  assert.equal(resolveEffectiveGasUrl(custom, validDefault), custom);
+});
+
 

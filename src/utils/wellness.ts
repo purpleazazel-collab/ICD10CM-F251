@@ -899,9 +899,43 @@ export function normalizeRecordsMap(raw: unknown): RecordsMap {
   return valid;
 }
 
+export function isPlaceholderGasUrl(url: string): boolean {
+  const trimmed = url.trim();
+  return !trimmed || trimmed === '[貼上你的 GAS /exec 網址]' || trimmed.includes('貼上你的 GAS');
+}
+
+export function resolveEffectiveGasUrl(customUrl: string, defaultUrl: string): string {
+  const custom = customUrl.trim();
+  if (custom) return custom;
+  const fallback = defaultUrl.trim();
+  if (!isPlaceholderGasUrl(fallback)) return fallback;
+  return '';
+}
+
+export function canUploadRecords(
+  records: RecordsMap
+): { ok: true; count: number } | { ok: false; count: 0; message: string } {
+  const count = Object.keys(records).filter((k) => /^\d{4}-\d{2}-\d{2}$/.test(k)).length;
+  if (count === 0) {
+    return { ok: false, count: 0, message: '目前無任何資料可上傳' };
+  }
+  return { ok: true, count };
+}
+
+export function upsertSingleRecord(
+  existing: RecordsMap,
+  entry: DailyEntry
+): RecordsMap {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(entry.date)) return existing;
+  return {
+    ...existing,
+    [entry.date]: normalizeEntry({ ...entry, date: entry.date }),
+  };
+}
+
 export function parseRecordsSyncResponse(raw: unknown): RecordsSyncApiResponse {
-  if (!raw || typeof raw !== 'object') {
-    return { ok: false, message: '雲端同步回傳格式無法辨識。' };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, message: '雲端回傳格式錯誤或為空，已保留本機資料。' };
   }
   const obj = raw as Record<string, unknown>;
   const isSuccess = obj.status === 'ok' || obj.ok === true;
@@ -913,17 +947,89 @@ export function parseRecordsSyncResponse(raw: unknown): RecordsSyncApiResponse {
           ? obj.error
           : typeof obj.message === 'string'
             ? obj.message
-            : '雲端拒絕同步請求。',
+            : '雲端拒絕同步請求，已保留本機資料。',
     };
   }
 
-  const records =
-    obj.records && typeof obj.records === 'object'
-      ? normalizeRecordsMap(obj.records)
-      : {};
+  // 防呆 1：禁止 null、undefined、陣列或非物件結構覆蓋本機資料
+  if (
+    !obj.records ||
+    typeof obj.records !== 'object' ||
+    Array.isArray(obj.records)
+  ) {
+    return {
+      ok: false,
+      message: '雲端紀錄內容為空或格式異常，已保留本機資料。',
+    };
+  }
+
+  const records = normalizeRecordsMap(obj.records);
   const updatedAt = typeof obj.updatedAt === 'string' ? obj.updatedAt : null;
 
   return { ok: true, records, updatedAt };
+}
+
+export interface SafeDownloadResult {
+  ok: boolean;
+  merged?: RecordsMap;
+  remoteCount?: number;
+  remoteUpdatedKeys?: string[];
+  message: string;
+}
+
+/**
+ * 防呆 1（下載防洗白）：
+ * 若雲端回傳失敗、格式異常、null、空陣列或空物件，絕不覆蓋本機資料。
+ * 有有效雲端資料時，採按日期安全合併，保留兩端各自獨有的日期並以較新 updatedAt 為準。
+ */
+export function validateCloudDownloadRecords(
+  localRecords: RecordsMap,
+  response: RecordsSyncApiResponse
+): SafeDownloadResult {
+  const localCount = Object.keys(localRecords).length;
+
+  if (!response.ok) {
+    return {
+      ok: false,
+      message: response.message ?? '從雲端讀取失敗，已完整保留本機資料。',
+    };
+  }
+
+  const remoteRecords = response.records;
+  if (!remoteRecords || typeof remoteRecords !== 'object' || Array.isArray(remoteRecords)) {
+    return {
+      ok: false,
+      message: '雲端回傳資料格式錯誤或為空，已完整保留本機資料。',
+    };
+  }
+
+  const remoteCount = Object.keys(remoteRecords).length;
+  if (remoteCount === 0) {
+    return {
+      ok: false,
+      message:
+        localCount > 0
+          ? `雲端目前回傳為空資料，為避免洗白已完整保留本機 ${localCount} 天紀錄！`
+          : '雲端目前尚無任何紀錄資料可下載。',
+    };
+  }
+
+  const { merged, remoteUpdatedKeys } = mergeRecordsByDate(localRecords, remoteRecords);
+  const addedCount = remoteUpdatedKeys.filter((k) => !localRecords[k]).length;
+  const updatedCount = remoteUpdatedKeys.length - addedCount;
+
+  const details: string[] = [];
+  if (addedCount > 0) details.push(`新增 ${addedCount} 天`);
+  if (updatedCount > 0) details.push(`更新 ${updatedCount} 天`);
+  const detailText = details.length > 0 ? `（${details.join('、')}）` : '（本機內容已是最新）';
+
+  return {
+    ok: true,
+    merged,
+    remoteCount,
+    remoteUpdatedKeys,
+    message: `已從雲端讀取 ${remoteCount} 天紀錄${detailText}。`,
+  };
 }
 
 export interface CloudSyncSummary {

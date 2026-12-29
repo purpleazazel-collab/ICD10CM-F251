@@ -1,22 +1,33 @@
+// 請在此貼上您的 Google Apps Script Web App (/exec) 網址，手機與無痕視窗打開即可直接讀取雲端紀錄
+export const DEFAULT_GAS_URL = '[貼上你的 GAS /exec 網址]';
+
 import {
   AppSettings,
   CloudSyncSummary,
   DEFAULT_SETTINGS,
+  DailyEntry,
   RecordsMap,
   RecordsSyncApiResponse,
   buildGasGetUrl,
   buildGasRecordsGetUrl,
+  canUploadRecords,
   createSeedRecords,
   getLocalDateString,
+  isPlaceholderGasUrl,
   isValidEntry,
   normalizeEntry,
   parseCloudSyncResponse,
   parseRecordsSyncResponse,
+  resolveEffectiveGasUrl,
 } from './wellness';
 
 const RECORDS_STORAGE_KEY = 'warm_wellness_diary_records_v1';
 const SETTINGS_STORAGE_KEY = 'warm_wellness_diary_settings_v1';
 const SEEDED_FLAG_KEY = 'warm_wellness_diary_seeded_v1';
+
+export function getEffectiveGasUrl(customUrl: string): string {
+  return resolveEffectiveGasUrl(customUrl, DEFAULT_GAS_URL);
+}
 
 export function loadRecords(): RecordsMap {
   try {
@@ -107,14 +118,21 @@ export function saveSettings(settings: AppSettings): void {
 function validateGasEndpoint(
   url: string
 ): { ok: true; value: string } | { ok: false; message: string } {
-  const trimmed = url.trim();
-  if (!trimmed) {
+  const effective = getEffectiveGasUrl(url);
+  if (!effective) {
+    const rawTrimmed = url.trim();
+    if (isPlaceholderGasUrl(rawTrimmed) && isPlaceholderGasUrl(DEFAULT_GAS_URL)) {
+      return {
+        ok: false,
+        message: '請先在「設定」中填入 GAS Web App 網址，或在 storage.ts 的 DEFAULT_GAS_URL 貼上您的 /exec 網址。',
+      };
+    }
     return { ok: false, message: '請先在右上角「設定」中填入 Google Apps Script 網址喔。' };
   }
 
   let parsedUrl: URL;
   try {
-    parsedUrl = new URL(trimmed);
+    parsedUrl = new URL(effective);
   } catch {
     return { ok: false, message: '網址格式看起來不正確，請確認是否為完整的 https:// 網址。' };
   }
@@ -123,7 +141,7 @@ function validateGasEndpoint(
     return { ok: false, message: '為了保護個人資料傳輸安全，只支援 https:// 開頭的 GAS Web App 網址。' };
   }
 
-  return { ok: true, value: trimmed };
+  return { ok: true, value: effective };
 }
 
 export async function uploadReportToGas(
@@ -199,7 +217,57 @@ export async function fetchCloudRecordsFromGas(
 }
 
 /**
- * Push local records to GAS for server-side merge via POST text/plain
+ * Push a SINGLE date entry to GAS for date-level merge via POST text/plain.
+ * Never overwrites other unmodified dates on mind_tracker_records.json.
+ * body: { action: "upsert_record", date, record, overwrite }
+ */
+export async function pushSingleRecordToGas(
+  url: string,
+  entry: DailyEntry,
+  token: string,
+  overwrite = false
+): Promise<RecordsSyncApiResponse> {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(entry.date)) {
+    return { ok: false, message: '日期格式不正確，無法上傳單筆紀錄。' };
+  }
+
+  const check = validateGasEndpoint(url);
+  if (!check.ok) {
+    return { ok: false, message: check.message };
+  }
+
+  const trimmedToken = token.trim();
+  const payload = JSON.stringify({
+    action: 'upsert_record',
+    date: entry.date,
+    record: entry,
+    overwrite,
+    ...(trimmedToken ? { token: trimmedToken } : {}),
+  });
+
+  try {
+    const res = await fetch(check.value, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'text/plain;charset=utf-8',
+      },
+      body: payload,
+    });
+
+    if (!res.ok) {
+      return { ok: false, message: `上傳單日紀錄失敗（狀態碼 ${res.status}）。` };
+    }
+
+    const data = (await res.json()) as unknown;
+    return parseRecordsSyncResponse(data);
+  } catch {
+    return { ok: false, message: '網路連線異常或無法連線至雲端，資料已安全保留於本機。' };
+  }
+}
+
+/**
+ * Push local records to GAS for date-level merge via POST text/plain.
+ * 防呆 2：禁止空資料上傳。
  * body: { action: "sync_records", records: localRecords }
  */
 export async function pushSyncRecordsToGas(
@@ -207,6 +275,11 @@ export async function pushSyncRecordsToGas(
   localRecords: RecordsMap,
   token: string
 ): Promise<RecordsSyncApiResponse> {
+  const uploadCheck = canUploadRecords(localRecords);
+  if (!uploadCheck.ok) {
+    return { ok: false, message: uploadCheck.message };
+  }
+
   const check = validateGasEndpoint(url);
   if (!check.ok) {
     return { ok: false, message: check.message };
@@ -229,13 +302,13 @@ export async function pushSyncRecordsToGas(
     });
 
     if (!res.ok) {
-      return { ok: false, message: `雙向同步失敗（狀態碼 ${res.status}）。` };
+      return { ok: false, message: `上傳至雲端失敗（狀態碼 ${res.status}）。` };
     }
 
     const data = (await res.json()) as unknown;
     return parseRecordsSyncResponse(data);
   } catch {
-    return { ok: false, message: '離線或無法連線至雲端，暫時使用本機快取。' };
+    return { ok: false, message: '離線或無法連線至雲端，資料已安全保留於本機。' };
   }
 }
 
@@ -300,7 +373,7 @@ export function downloadTextFile(filename: string, content: string, mimeType: st
 
 export const APPS_SCRIPT_SAMPLE = `// 請在「專案設定 > 指令碼屬性」新增 SYNC_TOKEN（不要把金鑰寫死在程式碼裡）
 var FOLDER_NAME = '暖暖身心日記週報';
-var RECORDS_FILENAME = '暖暖身心日記_sync.json';
+var RECORDS_FILENAME = 'mind_tracker_records.json';
 var LEGACY_UPDATED_AT = '1970-01-01T00:00:00.000Z';
 
 function getOrCreateFolder_() {
@@ -319,14 +392,16 @@ function readRecordsFile_(folder) {
   if (!files.hasNext()) return {};
   try {
     var content = files.next().getBlob().getDataAsString('UTF-8');
-    return JSON.parse(content || '{}') || {};
+    var parsed = JSON.parse(content || '{}');
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    return parsed;
   } catch (err) {
     return {};
   }
 }
 
 function writeRecordsFile_(folder, records) {
-  var json = JSON.stringify(records);
+  var json = JSON.stringify(records, null, 2);
   var files = folder.getFilesByName(RECORDS_FILENAME);
   if (files.hasNext()) {
     files.next().setContent(json);
@@ -335,14 +410,14 @@ function writeRecordsFile_(folder, records) {
   }
 }
 
-function mergeRecords_(a, b) {
+function mergeRecords_(existing, incoming) {
   var merged = {};
   var keys = {};
-  Object.keys(a || {}).forEach(function(k) { keys[k] = true; });
-  Object.keys(b || {}).forEach(function(k) { keys[k] = true; });
+  Object.keys(existing || {}).forEach(function(k) { keys[k] = true; });
+  Object.keys(incoming || {}).forEach(function(k) { keys[k] = true; });
   Object.keys(keys).forEach(function(k) {
-    var ra = a && a[k];
-    var rb = b && b[k];
+    var ra = existing && existing[k];
+    var rb = incoming && incoming[k];
     if (ra && !rb) { merged[k] = ra; return; }
     if (!ra && rb) { merged[k] = rb; return; }
     var ta = Date.parse(ra.updatedAt || LEGACY_UPDATED_AT) || 0;
@@ -352,48 +427,65 @@ function mergeRecords_(a, b) {
   return merged;
 }
 
+function jsonOut_(obj) {
+  return ContentService
+    .createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
 function doPost(e) {
-  var data = JSON.parse(e.postData.contents || '{}');
+  var data = JSON.parse((e && e.postData && e.postData.contents) || '{}');
   if (!checkToken_(data.token || '')) {
-    return ContentService
-      .createTextOutput(JSON.stringify({ status: 'error', error: 'Unauthorized' }))
-      .setMimeType(ContentService.MimeType.JSON);
+    return jsonOut_({ status: 'error', error: 'Unauthorized' });
   }
 
   var folder = getOrCreateFolder_();
+  var nowIso = new Date().toISOString();
 
-  if (data.action === 'sync_records') {
-    var current = readRecordsFile_(folder);
-    var merged = mergeRecords_(current, data.records || {});
-    writeRecordsFile_(folder, merged);
-    var nowIso = new Date().toISOString();
+  // 防呆 3：單日合併（只更新指定 YYYY-MM-DD，保留雲端其他所有日期）
+  if (data.action === 'upsert_record') {
+    var dateKey = String(data.date || '');
+    var record = data.record;
+    if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(dateKey) || !record || typeof record !== 'object' || Array.isArray(record)) {
+      return jsonOut_({ status: 'error', error: '無效的單日紀錄資料' });
+    }
+    var existing = readRecordsFile_(folder);
+    record.date = dateKey;
+    record.updatedAt = record.updatedAt || nowIso;
+    existing[dateKey] = record;
+    writeRecordsFile_(folder, existing);
     PropertiesService.getScriptProperties().setProperty('LAST_SYNC_AT', nowIso);
-    return ContentService
-      .createTextOutput(JSON.stringify({ status: 'ok', records: merged, updatedAt: nowIso }))
-      .setMimeType(ContentService.MimeType.JSON);
+    return jsonOut_({ status: 'ok', records: existing, updatedDate: dateKey, updatedAt: nowIso });
+  }
+
+  // 防呆 2 & 3：禁止空資料洗白，採日期單位合併保留雲端未修改的日期
+  if (data.action === 'sync_records') {
+    var incoming = data.records;
+    if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming) || Object.keys(incoming).length === 0) {
+      return jsonOut_({ status: 'error', error: '目前無任何資料可上傳（已防止雲端被清空）' });
+    }
+    var current = readRecordsFile_(folder);
+    var merged = mergeRecords_(current, incoming);
+    writeRecordsFile_(folder, merged);
+    PropertiesService.getScriptProperties().setProperty('LAST_SYNC_AT', nowIso);
+    return jsonOut_({ status: 'ok', records: merged, updatedAt: nowIso });
   }
 
   if (data.action === 'upload_weekly_md') {
     var file = folder.createFile(data.filename, data.content, MimeType.PLAIN_TEXT);
     var props = PropertiesService.getScriptProperties();
-    props.setProperty('LAST_UPLOAD_AT', new Date().toISOString());
+    props.setProperty('LAST_UPLOAD_AT', nowIso);
     props.setProperty('LAST_UPLOAD_FILENAME', data.filename);
-    return ContentService
-      .createTextOutput(JSON.stringify({ ok: true, id: file.getId() }))
-      .setMimeType(ContentService.MimeType.JSON);
+    return jsonOut_({ ok: true, id: file.getId() });
   }
 
-  return ContentService
-    .createTextOutput(JSON.stringify({ status: 'error', error: 'Unknown action' }))
-    .setMimeType(ContentService.MimeType.JSON);
+  return jsonOut_({ status: 'error', error: 'Unknown action' });
 }
 
 function doGet(e) {
   var params = (e && e.parameter) || {};
   if (!checkToken_(params.token || '')) {
-    return ContentService
-      .createTextOutput(JSON.stringify({ status: 'error', error: '同步金鑰不符' }))
-      .setMimeType(ContentService.MimeType.JSON);
+    return jsonOut_({ status: 'error', error: '同步金鑰不符' });
   }
 
   var folder = getOrCreateFolder_();
@@ -401,24 +493,20 @@ function doGet(e) {
 
   if (params.action === 'get_records') {
     var records = readRecordsFile_(folder);
-    return ContentService
-      .createTextOutput(JSON.stringify({
-        status: 'ok',
-        records: records,
-        updatedAt: props.getProperty('LAST_SYNC_AT') || null
-      }))
-      .setMimeType(ContentService.MimeType.JSON);
+    return jsonOut_({
+      status: 'ok',
+      records: records,
+      updatedAt: props.getProperty('LAST_SYNC_AT') || null
+    });
   }
 
   var files = folder.getFiles();
   var count = 0;
   while (files.hasNext()) { files.next(); count++; }
-  return ContentService
-    .createTextOutput(JSON.stringify({
-      ok: true,
-      lastUploadAt: props.getProperty('LAST_UPLOAD_AT') || null,
-      lastUploadFilename: props.getProperty('LAST_UPLOAD_FILENAME') || null,
-      fileCount: count
-    }))
-    .setMimeType(ContentService.MimeType.JSON);
+  return jsonOut_({
+    ok: true,
+    lastUploadAt: props.getProperty('LAST_UPLOAD_AT') || null,
+    lastUploadFilename: props.getProperty('LAST_UPLOAD_FILENAME') || null,
+    fileCount: count
+  });
 }`;

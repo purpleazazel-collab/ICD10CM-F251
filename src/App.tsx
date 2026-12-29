@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ChevronLeft,
   ChevronRight,
   CloudUpload,
   Download,
   FileText,
-  RefreshCw,
   Settings,
+  Upload,
 } from 'lucide-react';
 import {
   AppSettings,
@@ -14,6 +15,7 @@ import {
   RecordsMap,
   buildWeeklyReport,
   calculateCheckCount,
+  canUploadRecords,
   createEmptyEntry,
   formatChineseDate,
   getDateRangeEndingAt,
@@ -24,13 +26,16 @@ import {
   maybeAutoUploadWeeklyReport,
   mergeRecordsByDate,
   shiftDateString,
+  upsertSingleRecord,
+  validateCloudDownloadRecords,
 } from './utils/wellness';
 import {
   downloadTextFile,
   fetchCloudRecordsFromGas,
-  fetchCloudStatusFromGas,
+  getEffectiveGasUrl,
   loadRecords,
   loadSettings,
+  pushSingleRecordToGas,
   pushSyncRecordsToGas,
   saveRecords,
   saveSettings,
@@ -41,12 +46,14 @@ import { DailyForm } from './components/DailyForm';
 import { TrendChartCard } from './components/TrendChartCard';
 import { MarkdownPreviewModal } from './components/MarkdownPreviewModal';
 import { SettingsModal, SyncStatus } from './components/SettingsModal';
+import { ConfirmOverwriteModal } from './components/ConfirmOverwriteModal';
 
 const SYNC_STATUS_LABELS: Record<SyncStatus, string> = {
   idle: '尚未同步',
-  syncing: '同步中',
+  downloading: '讀取雲端中',
+  uploading: '上傳雲端中',
   synced: '已同步',
-  offline: '離線模式使用本機快取',
+  offline: '已保留本機資料',
 };
 
 export default function App() {
@@ -62,10 +69,12 @@ export default function App() {
   const [syncStatus, setSyncStatus] = useState<SyncStatus>(() =>
     loadSettings().lastSyncedAt ? 'synced' : 'idle'
   );
+  const [syncBanner, setSyncBanner] = useState<{ ok: boolean; message: string } | null>(null);
   const [uploadNotice, setUploadNotice] = useState<{ ok: boolean; message: string } | null>(null);
   const [autoBanner, setAutoBanner] = useState<string | null>(null);
+  const [dirtyDates, setDirtyDates] = useState<Record<string, true>>({});
+  const [overwriteTarget, setOverwriteTarget] = useState<DailyEntry | null>(null);
   const autoUploadTriggeredRef = useRef(false);
-  const bootSyncDoneRef = useRef(false);
   const recordsRef = useRef<RecordsMap>(records);
   recordsRef.current = records;
 
@@ -89,7 +98,7 @@ export default function App() {
     [todayStr]
   );
 
-  // Persist records changes
+  // Persist records changes and track edited date for dynamic single-date upload prompts
   const handleEntryChange = useCallback(
     (next: DailyEntry) => {
       const stamped: DailyEntry = {
@@ -101,7 +110,8 @@ export default function App() {
         saveRecords(updated);
         return updated;
       });
-      setSaveHint('已自動儲存');
+      setDirtyDates((prev) => ({ ...prev, [stamped.date]: true }));
+      setSaveHint('已自動儲存於本機');
     },
     []
   );
@@ -148,155 +158,29 @@ export default function App() {
     [settings, weeklyReport.content, weeklyReport.filename]
   );
 
-  const handleSyncCloud = useCallback(
+  // Safe single-direction Download from GAS (?action=get_records&t=...) with anti-wipe guardrails
+  const handleDownloadCloud = useCallback(
     async (overrideUrl?: string, overrideToken?: string): Promise<{ ok: boolean; message: string }> => {
-      setSyncing(true);
       const targetUrl = overrideUrl ?? settings.gasWebAppUrl;
       const targetToken = overrideToken ?? settings.gasToken;
-      const summary = await fetchCloudStatusFromGas(targetUrl, targetToken);
-      setSyncing(false);
-
-      if (!summary.ok) {
-        const err = { ok: false, message: summary.message ?? '拉取雲端狀態失敗。' };
-        setUploadNotice(err);
-        return err;
-      }
-
-      if (summary.lastUploadAt || summary.lastUploadFilename) {
-        setSettings((prev) => {
-          const next: AppSettings = {
-            ...prev,
-            lastUploadAt: summary.lastUploadAt ?? prev.lastUploadAt,
-            lastUploadFilename: summary.lastUploadFilename ?? prev.lastUploadFilename,
-          };
-          saveSettings(next);
-          return next;
-        });
-      }
-
-      if (summary.records && summary.importedCount && summary.importedCount > 0) {
-        setRecords((prev) => {
-          const { merged } = mergeRecordsByDate(prev, summary.records!);
-          saveRecords(merged);
-          return merged;
-        });
-      }
-
-      const parts: string[] = ['已更新雲端狀態'];
-      if (summary.fileCount !== null) parts.push(`週報共 ${summary.fileCount} 份`);
-      if (summary.importedCount && summary.importedCount > 0) {
-        parts.push(`已同步 ${summary.importedCount} 天紀錄`);
-      }
-      const okResult = { ok: true, message: `${parts.join(' · ')}。` };
-      setUploadNotice(okResult);
-      return okResult;
-    },
-    [settings.gasWebAppUrl, settings.gasToken]
-  );
-
-  const handleBidirectionalSync = useCallback(
-    async (overrideUrl?: string, overrideToken?: string): Promise<{ ok: boolean; message: string }> => {
-      const targetUrl = (overrideUrl ?? settings.gasWebAppUrl).trim();
-      const targetToken = (overrideToken ?? settings.gasToken).trim();
-      if (!targetUrl) {
-        const missing = { ok: false, message: '請先在「設定」中填入 Google Apps Script 網址喔。' };
-        setUploadNotice(missing);
-        return missing;
-      }
 
       setSyncing(true);
-      setSyncStatus('syncing');
+      setSyncStatus('downloading');
+      setSyncBanner(null);
 
-      const res = await pushSyncRecordsToGas(targetUrl, recordsRef.current, targetToken);
+      const pullRes = await fetchCloudRecordsFromGas(targetUrl, targetToken);
+      const checked = validateCloudDownloadRecords(recordsRef.current, pullRes);
       setSyncing(false);
 
-      if (!res.ok) {
+      if (!checked.ok || !checked.merged) {
         setSyncStatus('offline');
-        const err = { ok: false, message: res.message ?? '離線模式使用本機快取。' };
-        setUploadNotice(err);
+        const err = { ok: false, message: checked.message };
+        setSyncBanner(err);
         return err;
       }
 
-      const remoteRecords = res.records ?? {};
-      const latestLocal = recordsRef.current;
-      const { merged, remoteUpdatedKeys } = mergeRecordsByDate(latestLocal, remoteRecords);
-      setRecords(merged);
-      saveRecords(merged);
-
-      const syncedAt =
-        res.updatedAt && Number.isFinite(Date.parse(res.updatedAt))
-          ? res.updatedAt
-          : new Date().toISOString();
-
-      setSettings((prev) => {
-        const next: AppSettings = { ...prev, lastSyncedAt: syncedAt };
-        saveSettings(next);
-        return next;
-      });
-      setSyncStatus('synced');
-
-      const okMsg =
-        remoteUpdatedKeys.length > 0
-          ? `已完成雙向同步，共整合 ${Object.keys(merged).length} 天紀錄（更新了 ${remoteUpdatedKeys.length} 天雲端較新內容）。`
-          : `已完成雙向同步，共 ${Object.keys(merged).length} 天紀錄皆為最新！`;
-      const okResult = { ok: true, message: okMsg };
-      setUploadNotice(okResult);
-      return okResult;
-    },
-    [settings.gasWebAppUrl, settings.gasToken]
-  );
-
-  // Silent background cross-device sync on page load (never shows disruptive popups)
-  useEffect(() => {
-    if (bootSyncDoneRef.current) return;
-    const url = settings.gasWebAppUrl.trim();
-    if (!url) return;
-
-    bootSyncDoneRef.current = true;
-    const token = settings.gasToken.trim();
-
-    void (async () => {
-      setSyncStatus('syncing');
-      const pullRes = await fetchCloudRecordsFromGas(url, token);
-      if (!pullRes.ok) {
-        setSyncStatus('offline');
-        return;
-      }
-
-      const remoteRecords = pullRes.records ?? {};
-      const { merged, localNeedsPush, remoteUpdatedKeys } = mergeRecordsByDate(
-        recordsRef.current,
-        remoteRecords
-      );
-
-      if (remoteUpdatedKeys.length > 0) {
-        setRecords(merged);
-        saveRecords(merged);
-      }
-
-      if (localNeedsPush) {
-        const pushRes = await pushSyncRecordsToGas(url, merged, token);
-        if (!pushRes.ok) {
-          setSyncStatus('offline');
-          return;
-        }
-        if (pushRes.records) {
-          const finalMerge = mergeRecordsByDate(recordsRef.current, pushRes.records);
-          setRecords(finalMerge.merged);
-          saveRecords(finalMerge.merged);
-        }
-        const syncedAt =
-          pushRes.updatedAt && Number.isFinite(Date.parse(pushRes.updatedAt))
-            ? pushRes.updatedAt
-            : new Date().toISOString();
-        setSettings((prev) => {
-          const next: AppSettings = { ...prev, lastSyncedAt: syncedAt };
-          saveSettings(next);
-          return next;
-        });
-        setSyncStatus('synced');
-        return;
-      }
+      setRecords(checked.merged);
+      saveRecords(checked.merged);
 
       const syncedAt =
         pullRes.updatedAt && Number.isFinite(Date.parse(pullRes.updatedAt))
@@ -308,13 +192,143 @@ export default function App() {
         return next;
       });
       setSyncStatus('synced');
-    })();
-  }, [settings.gasWebAppUrl, settings.gasToken]);
 
-  // Auto-trigger weekly upload using fixed Asia/Taipei Sunday period key with retry & 30-min cooldown
+      const okResult = { ok: true, message: checked.message };
+      setSyncBanner(okResult);
+      return okResult;
+    },
+    [settings.gasWebAppUrl, settings.gasToken]
+  );
+
+  // Safe single-direction Upload (merge by date, never wipe cloud with empty data)
+  const handleUploadCloud = useCallback(
+    async (overrideUrl?: string, overrideToken?: string): Promise<{ ok: boolean; message: string }> => {
+      const uploadGuard = canUploadRecords(recordsRef.current);
+      if (!uploadGuard.ok) {
+        const blocked = { ok: false, message: uploadGuard.message };
+        setSyncBanner(blocked);
+        return blocked;
+      }
+
+      const targetUrl = overrideUrl ?? settings.gasWebAppUrl;
+      const targetToken = overrideToken ?? settings.gasToken;
+
+      setSyncing(true);
+      setSyncStatus('uploading');
+      setSyncBanner(null);
+
+      const res = await pushSyncRecordsToGas(targetUrl, recordsRef.current, targetToken);
+      setSyncing(false);
+
+      if (!res.ok) {
+        setSyncStatus('offline');
+        const err = { ok: false, message: res.message ?? '上傳失敗，資料已安全保留於本機。' };
+        setSyncBanner(err);
+        return err;
+      }
+
+      // Apply safe date-level merge with returned cloud records
+      const merged =
+        res.records && Object.keys(res.records).length > 0
+          ? mergeRecordsByDate(recordsRef.current, res.records).merged
+          : recordsRef.current;
+      setRecords(merged);
+      saveRecords(merged);
+      setDirtyDates({});
+
+      const syncedAt =
+        res.updatedAt && Number.isFinite(Date.parse(res.updatedAt))
+          ? res.updatedAt
+          : new Date().toISOString();
+      setSettings((prev) => {
+        const next: AppSettings = { ...prev, lastSyncedAt: syncedAt };
+        saveSettings(next);
+        return next;
+      });
+      setSyncStatus('synced');
+
+      const okResult = {
+        ok: true,
+        message: `已安全上傳並按日期合併 ${uploadGuard.count} 天紀錄（雲端其他日期已完整保留）。`,
+      };
+      setSyncBanner(okResult);
+      return okResult;
+    },
+    [settings.gasWebAppUrl, settings.gasToken]
+  );
+
+  // Single-date merge upload helper (used by "僅上傳當日內容" and confirmed "上傳並覆蓋舊檔案")
+  const handleUpsertSingleDate = useCallback(
+    async (targetEntry: DailyEntry, overwrite: boolean): Promise<{ ok: boolean; message: string }> => {
+      const stamped: DailyEntry = {
+        ...targetEntry,
+        updatedAt: new Date().toISOString(),
+      };
+
+      setSyncing(true);
+      setSyncStatus('uploading');
+      setSyncBanner(null);
+
+      const res = await pushSingleRecordToGas(
+        settings.gasWebAppUrl,
+        stamped,
+        settings.gasToken,
+        overwrite
+      );
+      setSyncing(false);
+
+      if (!res.ok) {
+        setSyncStatus('offline');
+        const err = {
+          ok: false,
+          message: res.message ?? '單日上傳失敗，內容仍安全儲存在本機。',
+        };
+        setSyncBanner(err);
+        return err;
+      }
+
+      setRecords((prev) => {
+        const nextLocal = upsertSingleRecord(prev, stamped);
+        const merged =
+          res.records && Object.keys(res.records).length > 0
+            ? mergeRecordsByDate(nextLocal, res.records).merged
+            : nextLocal;
+        saveRecords(merged);
+        return merged;
+      });
+      setDirtyDates((prev) => {
+        const copy = { ...prev };
+        delete copy[stamped.date];
+        return copy;
+      });
+
+      const syncedAt =
+        res.updatedAt && Number.isFinite(Date.parse(res.updatedAt))
+          ? res.updatedAt
+          : new Date().toISOString();
+      setSettings((prev) => {
+        const next: AppSettings = { ...prev, lastSyncedAt: syncedAt };
+        saveSettings(next);
+        return next;
+      });
+      setSyncStatus('synced');
+
+      const okResult = {
+        ok: true,
+        message: overwrite
+          ? `已覆蓋雲端 ${stamped.date} 的紀錄，其他日期皆完整保留。`
+          : `已僅上傳當日（${stamped.date}）內容至雲端合併！`,
+      };
+      setSyncBanner(okResult);
+      return okResult;
+    },
+    [settings.gasWebAppUrl, settings.gasToken]
+  );
+
+  // Auto-trigger weekly Markdown report upload using fixed Asia/Taipei Sunday period key
   useEffect(() => {
     if (autoUploadTriggeredRef.current) return;
-    if (!settings.autoUploadWeekly || !settings.gasWebAppUrl.trim()) return;
+    if (!settings.autoUploadWeekly || !getEffectiveGasUrl(settings.gasWebAppUrl)) return;
 
     autoUploadTriggeredRef.current = true;
     void (async () => {
@@ -383,10 +397,14 @@ export default function App() {
     const empty: RecordsMap = {};
     setRecords(empty);
     saveRecords(empty);
+    setDirtyDates({});
     setSaveHint('已清除全部紀錄');
   }, []);
 
   const isToday = selectedDate === todayStr;
+  const isPastDate = selectedDate < todayStr;
+  const isCurrentDirty = Boolean(dirtyDates[selectedDate]);
+  const localRecordCount = Object.keys(records).length;
 
   return (
     <div className="min-h-screen flex flex-col">
@@ -425,37 +443,80 @@ export default function App() {
             </div>
           </div>
 
-          {/* Right: Sync + Settings Buttons */}
+          {/* Right: Independent Download, Upload & Settings Buttons */}
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <button
               type="button"
               disabled={syncing}
-              onClick={() => void handleBidirectionalSync()}
-              aria-label="立即雙向同步"
-              title={`跨裝置雙向同步（${SYNC_STATUS_LABELS[syncStatus]}）`}
+              onClick={() => void handleDownloadCloud()}
+              aria-label="下載（從雲端讀取）"
+              title="下載（從雲端讀取 mind_tracker_records.json）"
               className="btn-bouncy choice-lip min-h-[44px] min-w-[44px] px-2.5 sm:px-3.5 py-2 rounded-2xl bg-[#DCEFFA] border-2 border-[#8DC9EA] hover:bg-[#CBE6F7] text-[#235F80] font-bold text-sm inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-60"
             >
-              <RefreshCw
-                className={`w-4 h-4 ${syncing ? 'animate-spin' : ''}`}
+              <Download
+                className={`w-4 h-4 ${syncStatus === 'downloading' ? 'animate-pulse' : ''}`}
                 aria-hidden="true"
               />
-              <span className="hidden sm:inline">立即雙向同步</span>
+              <span className="hidden sm:inline">下載</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={syncing || localRecordCount === 0}
+              onClick={() => void handleUploadCloud()}
+              aria-label="上傳（同步至雲端）"
+              title={
+                localRecordCount === 0
+                  ? '目前無任何資料可上傳'
+                  : '上傳（按日期合併至雲端 mind_tracker_records.json）'
+              }
+              className="btn-bouncy choice-lip min-h-[44px] min-w-[44px] px-2.5 sm:px-3.5 py-2 rounded-2xl bg-[#B8E6D0] border-2 border-[#76C9A2] hover:bg-[#A6DFC4] text-[#1E5C3E] font-bold text-sm inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-50"
+            >
+              <Upload
+                className={`w-4 h-4 ${syncStatus === 'uploading' ? 'animate-pulse' : ''}`}
+                aria-hidden="true"
+              />
+              <span className="hidden sm:inline">上傳</span>
             </button>
 
             <button
               type="button"
               onClick={() => setSettingsOpen(true)}
               aria-label="設定"
-              className="btn-bouncy choice-lip min-h-[44px] px-3 sm:px-4 py-2 rounded-2xl bg-[#FFFDFA] border-2 border-[#DEC9B1] hover:border-[#C9AC8E] text-[#5C4B3B] font-bold text-sm inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              className="btn-bouncy choice-lip min-h-[44px] min-w-[44px] px-2.5 sm:px-3.5 py-2 rounded-2xl bg-[#FFFDFA] border-2 border-[#DEC9B1] hover:border-[#C9AC8E] text-[#5C4B3B] font-bold text-sm inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
             >
               <Settings className="w-4 h-4" aria-hidden="true" />
-              <span>設定</span>
+              <span className="hidden sm:inline">設定</span>
             </button>
           </div>
         </div>
       </header>
 
       <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 py-5 sm:py-7 space-y-5">
+        {/* Explicit cloud Download/Upload result banner (including anti-wipe errors) */}
+        {syncBanner && (
+          <div
+            role={syncBanner.ok ? 'status' : 'alert'}
+            data-testid="sync-feedback-banner"
+            className={`animate-pop-in rounded-2xl border-2 px-4 py-3 flex items-center justify-between gap-3 text-sm font-bold ${
+              syncBanner.ok
+                ? 'bg-[#E8F8F0] border-[#96DAB8] text-[#236B4A]'
+                : 'bg-[#FFEBF0] border-[#F2A3B8] text-[#942B49]'
+            }`}
+          >
+            <span className="min-w-0 break-words">{syncBanner.message}</span>
+            <button
+              type="button"
+              onClick={() => setSyncBanner(null)}
+              className={`btn-bouncy px-2.5 py-1 rounded-lg bg-[#FFFDFA] text-xs whitespace-nowrap shrink-0 ${
+                syncBanner.ok ? 'text-[#236B4A]' : 'text-[#942B49]'
+              }`}
+            >
+              關閉
+            </button>
+          </div>
+        )}
+
         {/* Auto-upload notification banner */}
         {autoBanner && (
           <div
@@ -494,15 +555,15 @@ export default function App() {
                   {isToday ? '今天' : '補記日期'} · {saveHint} ·{' '}
                   <span
                     data-testid="header-sync-status"
-                    className={
+                    className={`inline-block whitespace-nowrap ${
                       syncStatus === 'synced'
                         ? 'text-[#236B4A] font-bold'
                         : syncStatus === 'offline'
                           ? 'text-[#964912] font-bold'
-                          : syncStatus === 'syncing'
+                          : syncStatus === 'downloading' || syncStatus === 'uploading'
                             ? 'text-[#235F80] font-bold'
                             : 'text-[#7E6B58]'
-                    }
+                    }`}
                   >
                     {SYNC_STATUS_LABELS[syncStatus]}
                   </span>
@@ -585,6 +646,65 @@ export default function App() {
             })}
           </div>
         </section>
+
+        {/* Dynamic prompt bar after editing: today vs past date */}
+        {isCurrentDirty && isToday && (
+          <div
+            data-testid="today-upload-prompt"
+            className="animate-pop-in rounded-2xl bg-[#E8F8F0] border-2 border-[#84CAA7] px-4 py-3.5 flex flex-wrap items-center justify-between gap-3"
+          >
+            <div className="min-w-0">
+              <p className="text-sm font-black text-[#1E5C3E]">
+                今日紀錄已儲存於本機
+              </p>
+              <p className="text-xs text-[#236B4A] mt-0.5">
+                只會將今天（{selectedDate}）合併至雲端，不影響其他日期紀錄
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={syncing}
+              onClick={() => void handleUpsertSingleDate(currentEntry, false)}
+              data-testid="btn-upload-today-only"
+              className="btn-bouncy choice-lip min-h-[44px] px-4 py-2 rounded-2xl bg-[#B8E6D0] border-2 border-[#5BB68B] text-[#1E5C3E] font-black text-sm inline-flex items-center gap-2 whitespace-nowrap shrink-0 disabled:opacity-60"
+            >
+              <CloudUpload className="w-4 h-4" aria-hidden="true" />
+              {syncStatus === 'uploading' ? '上傳中……' : '僅上傳當日內容'}
+            </button>
+          </div>
+        )}
+
+        {isCurrentDirty && isPastDate && (
+          <div
+            data-testid="past-overwrite-prompt"
+            className="animate-pop-in rounded-2xl bg-[#FFF0E2] border-2 border-[#E69B5C] px-4 py-3.5 flex flex-wrap items-center justify-between gap-3"
+          >
+            <div className="flex items-start gap-2.5 min-w-0">
+              <AlertTriangle
+                className="w-5 h-5 text-[#B0561B] shrink-0 mt-0.5"
+                aria-hidden="true"
+              />
+              <div className="min-w-0">
+                <p className="text-sm font-black text-[#964912]">
+                  您剛修改了歷史紀錄（{selectedDate}）
+                </p>
+                <p className="text-xs text-[#7D3A0C] mt-0.5">
+                  上傳前會先顯示二次確認視窗，只覆蓋這一天、保留雲端其他日期
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={syncing}
+              onClick={() => setOverwriteTarget(currentEntry)}
+              data-testid="btn-overwrite-past-date"
+              className="btn-bouncy choice-lip min-h-[44px] px-4 py-2 rounded-2xl bg-[#FFD3B0] border-2 border-[#E08944] text-[#7D3A0C] font-black text-sm inline-flex items-center gap-2 whitespace-nowrap shrink-0 disabled:opacity-60"
+            >
+              <AlertTriangle className="w-4 h-4" aria-hidden="true" />
+              上傳並覆蓋舊檔案
+            </button>
+          </div>
+        )}
 
         {/* Main 2-column desktop layout */}
         <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.15fr)_minmax(420px,0.95fr)] gap-5 items-start">
@@ -676,16 +796,6 @@ export default function App() {
                     {uploading ? '上傳中……' : '上傳至 Google 雲端硬碟'}
                   </button>
                 </div>
-
-                <button
-                  type="button"
-                  disabled={syncing}
-                  onClick={() => void handleSyncCloud()}
-                  className="btn-bouncy w-full min-h-[42px] px-4 py-2 rounded-2xl bg-[#FAF4EC] border border-[#E5D3BC] hover:bg-[#F2E7D8] text-[#5C4B3B] font-bold text-xs sm:text-sm inline-flex items-center justify-center gap-2 disabled:opacity-60"
-                >
-                  <RefreshCw className={`w-4 h-4 ${syncing ? 'animate-spin' : ''}`} aria-hidden="true" />
-                  {syncing ? '拉取雲端狀態中……' : '拉取雲端狀態／同步紀錄'}
-                </button>
               </div>
 
               {uploadNotice && !previewOpen && (
@@ -723,6 +833,24 @@ export default function App() {
         uploadNotice={uploadNotice}
       />
 
+      <ConfirmOverwriteModal
+        open={Boolean(overwriteTarget)}
+        entry={overwriteTarget}
+        submitting={syncStatus === 'uploading'}
+        onCancel={() => setOverwriteTarget(null)}
+        onConfirm={() => {
+          if (!overwriteTarget) return;
+          const target = overwriteTarget;
+          void handleUpsertSingleDate(target, true).then((res) => {
+            if (res.ok) {
+              setOverwriteTarget(null);
+            } else {
+              setOverwriteTarget(null);
+            }
+          });
+        }}
+      />
+
       <SettingsModal
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
@@ -731,8 +859,8 @@ export default function App() {
         records={records}
         onImportBackup={handleImportBackup}
         onClearAllRecords={handleClearAllRecords}
-        onSyncCloud={handleSyncCloud}
-        onBidirectionalSync={handleBidirectionalSync}
+        onDownloadCloud={handleDownloadCloud}
+        onUploadCloud={handleUploadCloud}
         syncing={syncing}
         syncStatus={syncStatus}
       />
