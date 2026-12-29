@@ -246,6 +246,16 @@ export default function App() {
         return err;
       }
 
+      if (res.isWeeklyReportResponse) {
+        setSyncStatus('synced');
+        const infoResult = {
+          ok: true,
+          message: res.message ?? '已收到雲端回應，已保留本機紀錄未被覆蓋。',
+        };
+        setSyncBanner(infoResult);
+        return infoResult;
+      }
+
       // Apply safe date-level merge with returned cloud records
       const merged =
         res.records && Object.keys(res.records).length > 0
@@ -268,7 +278,9 @@ export default function App() {
 
       const okResult = {
         ok: true,
-        message: `已安全上傳並按日期合併 ${Object.keys(merged).length} 天紀錄（雲端其他日期已完整保留）。`,
+        message:
+          res.message ??
+          `已安全上傳並按日期合併 ${Object.keys(merged).length} 天紀錄（雲端其他日期已完整保留）。`,
       };
       setSyncBanner(okResult);
       return okResult;
@@ -320,6 +332,16 @@ export default function App() {
         return err;
       }
 
+      if (res.isWeeklyReportResponse) {
+        setSyncStatus('synced');
+        const infoResult = {
+          ok: true,
+          message: res.message ?? '已收到雲端回應，已保留本機紀錄未被覆蓋。',
+        };
+        setSyncBanner(infoResult);
+        return infoResult;
+      }
+
       setRecords((prev) => {
         const withRemote =
           preRead.records && Object.keys(preRead.records).length > 0
@@ -352,9 +374,11 @@ export default function App() {
 
       const okResult = {
         ok: true,
-        message: overwrite
-          ? `已覆蓋雲端 ${stamped.date} 的紀錄，其他日期皆完整保留。`
-          : `已僅上傳當日（${stamped.date}）內容至雲端合併！`,
+        message:
+          res.message ??
+          (overwrite
+            ? `已覆蓋雲端 ${stamped.date} 的紀錄，其他日期皆完整保留。`
+            : `已僅上傳當日（${stamped.date}）內容至雲端合併！`),
       };
       setSyncBanner(okResult);
       return okResult;

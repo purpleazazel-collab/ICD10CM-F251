@@ -19,6 +19,7 @@ import {
   normalizeEntry,
   parseCloudSyncResponse,
   parseRecordsSyncResponse,
+  parseRecordsUploadResponse,
   resolveEffectiveGasUrl,
 } from './wellness';
 
@@ -230,6 +231,50 @@ async function parseGasJsonResponse(
   return parsed;
 }
 
+async function parseGasUploadResponse(
+  res: Response,
+  actionLabel: string
+): Promise<RecordsSyncApiResponse> {
+  const rawText = await res.text();
+  const snippet = formatResponseSnippet(rawText, 120);
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      message: `${actionLabel}失敗（HTTP ${res.status}）${snippet ? `：${snippet}` : ''}`,
+    };
+  }
+
+  if (!rawText.trim()) {
+    return {
+      ok: false,
+      message: `${actionLabel}失敗：雲端回傳為空（HTTP ${res.status}）`,
+    };
+  }
+
+  let data: unknown;
+  try {
+    data = JSON.parse(rawText) as unknown;
+  } catch {
+    return {
+      ok: false,
+      message: `${actionLabel}失敗：雲端回傳非 JSON 格式（HTTP ${res.status}）：${snippet}`,
+    };
+  }
+
+  const parsed = parseRecordsUploadResponse(data);
+  if (!parsed.ok) {
+    const baseMsg = parsed.message ?? '上傳回應異常，已保留本機資料。';
+    const detail = snippet ? `，回應前 120 字：${snippet}` : '';
+    return {
+      ok: false,
+      message: `${baseMsg}（HTTP ${res.status}${detail}）`,
+    };
+  }
+
+  return parsed;
+}
+
 /**
  * Pull remote daily records JSON via GET ?action=get_records&t=${Date.now()}
  */
@@ -301,7 +346,7 @@ export async function pushSingleRecordToGas(
       body: payload,
     });
 
-    return await parseGasJsonResponse(res, '上傳單日紀錄');
+    return await parseGasUploadResponse(res, '上傳單日紀錄');
   } catch (err) {
     const reason = err instanceof Error && err.message ? err.message : '網路連線異常';
     return { ok: false, message: `上傳單日紀錄失敗（${reason}），資料已安全保留於本機。` };
@@ -344,7 +389,7 @@ export async function pushSyncRecordsToGas(
       body: payload,
     });
 
-    return await parseGasJsonResponse(res, '上傳至雲端');
+    return await parseGasUploadResponse(res, '上傳至雲端');
   } catch (err) {
     const reason = err instanceof Error && err.message ? err.message : '網路連線異常';
     return { ok: false, message: `上傳至雲端失敗（${reason}），資料已安全保留於本機。` };

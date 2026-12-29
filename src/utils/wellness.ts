@@ -886,6 +886,8 @@ export interface RecordsSyncApiResponse {
   records?: RecordsMap;
   updatedAt?: string | null;
   message?: string;
+  isWeeklyReportResponse?: boolean;
+  filename?: string | null;
 }
 
 export function normalizeRecordsMap(raw: unknown): RecordsMap {
@@ -1018,6 +1020,80 @@ export function parseRecordsSyncResponse(raw: unknown): RecordsSyncApiResponse {
   const updatedAt = typeof obj.updatedAt === 'string' ? obj.updatedAt : null;
 
   return { ok: true, records, updatedAt };
+}
+
+/**
+ * 解析 POST 上傳每日紀錄的 GAS 回應。
+ * 只有在 GET ?action=get_records 下載時才嚴格驗證 records 結構；
+ * POST 回應若包含 filename 或 action === "updated"（例如週報上傳回應），
+ * 不當成紀錄格式異常攔截，改回傳明確摘要並保留本機資料。
+ */
+export function parseRecordsUploadResponse(raw: unknown): RecordsSyncApiResponse {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, message: '雲端回傳格式錯誤或為空，已保留本機資料。' };
+  }
+  const obj = raw as Record<string, unknown>;
+
+  const isExplicitError =
+    obj.status === 'error' ||
+    obj.ok === false ||
+    (typeof obj.error === 'string' && obj.error.trim().length > 0);
+  if (isExplicitError) {
+    return {
+      ok: false,
+      message:
+        typeof obj.error === 'string'
+          ? obj.error
+          : typeof obj.message === 'string'
+            ? obj.message
+            : '雲端拒絕上傳請求，已保留本機資料。',
+    };
+  }
+
+  const hasValidRecordsObject =
+    Boolean(obj.records) &&
+    typeof obj.records === 'object' &&
+    !Array.isArray(obj.records);
+  const updatedAt = typeof obj.updatedAt === 'string' ? obj.updatedAt : null;
+
+  if (hasValidRecordsObject) {
+    return {
+      ok: true,
+      records: normalizeRecordsMap(obj.records),
+      updatedAt,
+    };
+  }
+
+  const action = typeof obj.action === 'string' ? obj.action : null;
+  const filename = typeof obj.filename === 'string' && obj.filename.trim() ? obj.filename.trim() : null;
+  const fileId = typeof obj.fileId === 'string' && obj.fileId.trim() ? obj.fileId.trim() : null;
+
+  if (filename || action === 'updated') {
+    const summaryParts: string[] = [];
+    if (action) summaryParts.push(`action: ${action}`);
+    if (filename) summaryParts.push(`檔名：${filename}`);
+    if (fileId) summaryParts.push(`fileId：${fileId}`);
+    return {
+      ok: true,
+      isWeeklyReportResponse: true,
+      filename,
+      updatedAt,
+      message: `已收到雲端回應（${summaryParts.join(' · ')}）。此為 GAS 週報端點回應而非 sync_records 紀錄結構，已保留本機資料未被覆蓋。`,
+    };
+  }
+
+  if (obj.status === 'ok' || obj.ok === true) {
+    return {
+      ok: true,
+      updatedAt,
+      message: '已收到雲端確認回應（HTTP 200），已保留本機紀錄。',
+    };
+  }
+
+  return {
+    ok: false,
+    message: '雲端上傳回應無法辨識，已保留本機資料。',
+  };
 }
 
 export interface SafeDownloadResult {

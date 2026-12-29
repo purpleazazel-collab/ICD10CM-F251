@@ -23,6 +23,7 @@ import {
   normalizeEntry,
   parseCloudSyncResponse,
   parseRecordsSyncResponse,
+  parseRecordsUploadResponse,
   resolveEffectiveGasUrl,
   setSleepNormal,
   shouldAutoUploadWeekly,
@@ -595,6 +596,30 @@ test('parseRecordsSyncResponse distinguishes weekly upload response from empty/m
   assert.match(weeklyUploadResp.message ?? '', /upload_weekly_md/);
   assert.match(weeklyUploadResp.message ?? '', /sync_records/);
   assert.doesNotMatch(weeklyUploadResp.message ?? '', /雲端紀錄內容為空或格式異常/);
+});
+
+test('parseRecordsUploadResponse displays explicit summary for filename/action: updated without rejecting as malformed records', () => {
+  const parsed = parseRecordsUploadResponse({
+    status: 'ok',
+    action: 'updated',
+    filename: '身心紀錄週報_2026-12-29.md',
+    fileId: '1Ov-o6Q-PgqG_rs3vNy7g9vpBjVxmXgRK',
+  });
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.isWeeklyReportResponse, true);
+  assert.equal(parsed.filename, '身心紀錄週報_2026-12-29.md');
+  assert.match(parsed.message ?? '', /action: updated/);
+  assert.match(parsed.message ?? '', /身心紀錄週報_2026-12-29\.md/);
+  assert.match(parsed.message ?? '', /1Ov-o6Q-PgqG_rs3vNy7g9vpBjVxmXgRK/);
+  assert.doesNotMatch(parsed.message ?? '', /雲端紀錄內容為空或格式異常/);
+
+  const validAck = parseRecordsUploadResponse({ status: 'ok', updatedAt: '2026-12-29T09:30:00.000Z' });
+  assert.equal(validAck.ok, true);
+  assert.equal(validAck.isWeeklyReportResponse, undefined);
+
+  const errAck = parseRecordsUploadResponse({ status: 'error', error: 'Unauthorized' });
+  assert.equal(errAck.ok, false);
+  assert.equal(errAck.message, 'Unauthorized');
 });
 
 test('validateCloudDownloadRecords prevents wiping local data when cloud fails or returns empty', () => {
