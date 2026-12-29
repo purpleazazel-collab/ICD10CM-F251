@@ -286,3 +286,44 @@ export function WarmHeartIcon({ className = 'w-11 h-11' }: { className?: string 
     </svg>
   );
 }
+
+/** Exercise offset icon: Cute pastel running sneaker with happy sparkle */
+export function ExerciseSparkIcon({ className = 'w-11 h-11' }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 64 64" className={className} aria-hidden="true">
+      <circle cx="32" cy="33" r="24" fill="#E6F8EE" />
+      {/* Little motion lines */}
+      <path d="M9 31 H16" stroke="#6AC499" strokeWidth="2.8" strokeLinecap="round" />
+      <path d="M7 38 H13" stroke="#96DAB8" strokeWidth="2.5" strokeLinecap="round" />
+      {/* Cute pastel sneaker */}
+      <path
+        d="M17 36 C17 30 22 25 27 25 L31 32 C34 34 40 34 46 35 C51 35.8 54 39 54 43 L54 46 C54 47.6 52.6 49 51 49 L19 49 C17.3 49 16 47.7 16 46 L16 39 C16 37.8 16.4 36.8 17 36 Z"
+        fill="#FFFDF9"
+        stroke="#5C4B3B"
+        strokeWidth="2.6"
+        strokeLinejoin="round"
+      />
+      {/* Mint shoe body accent */}
+      <path
+        d="M16.5 42 L53.5 42 L53.5 46 C53.5 47.4 52.4 48.5 51 48.5 L19 48.5 C17.6 48.5 16.5 47.4 16.5 46 Z"
+        fill="#B8E6D0"
+      />
+      {/* Shoelace stripes */}
+      <path d="M31 31 L34 35" stroke="#5C4B3B" strokeWidth="2.2" strokeLinecap="round" />
+      <path d="M36 32.5 L38.5 36" stroke="#5C4B3B" strokeWidth="2.2" strokeLinecap="round" />
+      {/* Cute smile on shoe side */}
+      <circle cx="24.5" cy="39" r="1.8" fill="#5C4B3B" />
+      <circle cx="29.5" cy="39" r="1.8" fill="#5C4B3B" />
+      <ellipse cx="21.5" cy="41.5" rx="2.1" ry="1.3" fill="#FFC2D1" />
+      {/* Little star sparkle */}
+      <path
+        d="M47 16 L48.6 20.4 L53 22 L48.6 23.6 L47 28 L45.4 23.6 L41 22 L45.4 20.4 Z"
+        fill="#FFD47D"
+        stroke="#5C4B3B"
+        strokeWidth="1.6"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+

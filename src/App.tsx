@@ -22,13 +22,16 @@ import {
   getSundayKey,
   getWeekdayLabel,
   maybeAutoUploadWeeklyReport,
+  mergeRecordsByDate,
   shiftDateString,
 } from './utils/wellness';
 import {
   downloadTextFile,
+  fetchCloudRecordsFromGas,
   fetchCloudStatusFromGas,
   loadRecords,
   loadSettings,
+  pushSyncRecordsToGas,
   saveRecords,
   saveSettings,
   uploadReportToGas,
@@ -37,7 +40,14 @@ import { MoodMascot } from './components/CuteIllustrations';
 import { DailyForm } from './components/DailyForm';
 import { TrendChartCard } from './components/TrendChartCard';
 import { MarkdownPreviewModal } from './components/MarkdownPreviewModal';
-import { SettingsModal } from './components/SettingsModal';
+import { SettingsModal, SyncStatus } from './components/SettingsModal';
+
+const SYNC_STATUS_LABELS: Record<SyncStatus, string> = {
+  idle: '尚未同步',
+  syncing: '同步中',
+  synced: '已同步',
+  offline: '離線模式使用本機快取',
+};
 
 export default function App() {
   const todayStr = useMemo(() => getLocalDateString(), []);
@@ -49,9 +59,15 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>(() =>
+    loadSettings().lastSyncedAt ? 'synced' : 'idle'
+  );
   const [uploadNotice, setUploadNotice] = useState<{ ok: boolean; message: string } | null>(null);
   const [autoBanner, setAutoBanner] = useState<string | null>(null);
   const autoUploadTriggeredRef = useRef(false);
+  const bootSyncDoneRef = useRef(false);
+  const recordsRef = useRef<RecordsMap>(records);
+  recordsRef.current = records;
 
   const currentEntry: DailyEntry = useMemo(
     () => records[selectedDate] ?? createEmptyEntry(selectedDate),
@@ -160,7 +176,7 @@ export default function App() {
 
       if (summary.records && summary.importedCount && summary.importedCount > 0) {
         setRecords((prev) => {
-          const merged = { ...prev, ...summary.records };
+          const { merged } = mergeRecordsByDate(prev, summary.records!);
           saveRecords(merged);
           return merged;
         });
@@ -177,6 +193,123 @@ export default function App() {
     },
     [settings.gasWebAppUrl, settings.gasToken]
   );
+
+  const handleBidirectionalSync = useCallback(
+    async (overrideUrl?: string, overrideToken?: string): Promise<{ ok: boolean; message: string }> => {
+      const targetUrl = (overrideUrl ?? settings.gasWebAppUrl).trim();
+      const targetToken = (overrideToken ?? settings.gasToken).trim();
+      if (!targetUrl) {
+        const missing = { ok: false, message: '請先在「設定」中填入 Google Apps Script 網址喔。' };
+        setUploadNotice(missing);
+        return missing;
+      }
+
+      setSyncing(true);
+      setSyncStatus('syncing');
+
+      const res = await pushSyncRecordsToGas(targetUrl, recordsRef.current, targetToken);
+      setSyncing(false);
+
+      if (!res.ok) {
+        setSyncStatus('offline');
+        const err = { ok: false, message: res.message ?? '離線模式使用本機快取。' };
+        setUploadNotice(err);
+        return err;
+      }
+
+      const remoteRecords = res.records ?? {};
+      const latestLocal = recordsRef.current;
+      const { merged, remoteUpdatedKeys } = mergeRecordsByDate(latestLocal, remoteRecords);
+      setRecords(merged);
+      saveRecords(merged);
+
+      const syncedAt =
+        res.updatedAt && Number.isFinite(Date.parse(res.updatedAt))
+          ? res.updatedAt
+          : new Date().toISOString();
+
+      setSettings((prev) => {
+        const next: AppSettings = { ...prev, lastSyncedAt: syncedAt };
+        saveSettings(next);
+        return next;
+      });
+      setSyncStatus('synced');
+
+      const okMsg =
+        remoteUpdatedKeys.length > 0
+          ? `已完成雙向同步，共整合 ${Object.keys(merged).length} 天紀錄（更新了 ${remoteUpdatedKeys.length} 天雲端較新內容）。`
+          : `已完成雙向同步，共 ${Object.keys(merged).length} 天紀錄皆為最新！`;
+      const okResult = { ok: true, message: okMsg };
+      setUploadNotice(okResult);
+      return okResult;
+    },
+    [settings.gasWebAppUrl, settings.gasToken]
+  );
+
+  // Silent background cross-device sync on page load (never shows disruptive popups)
+  useEffect(() => {
+    if (bootSyncDoneRef.current) return;
+    const url = settings.gasWebAppUrl.trim();
+    if (!url) return;
+
+    bootSyncDoneRef.current = true;
+    const token = settings.gasToken.trim();
+
+    void (async () => {
+      setSyncStatus('syncing');
+      const pullRes = await fetchCloudRecordsFromGas(url, token);
+      if (!pullRes.ok) {
+        setSyncStatus('offline');
+        return;
+      }
+
+      const remoteRecords = pullRes.records ?? {};
+      const { merged, localNeedsPush, remoteUpdatedKeys } = mergeRecordsByDate(
+        recordsRef.current,
+        remoteRecords
+      );
+
+      if (remoteUpdatedKeys.length > 0) {
+        setRecords(merged);
+        saveRecords(merged);
+      }
+
+      if (localNeedsPush) {
+        const pushRes = await pushSyncRecordsToGas(url, merged, token);
+        if (!pushRes.ok) {
+          setSyncStatus('offline');
+          return;
+        }
+        if (pushRes.records) {
+          const finalMerge = mergeRecordsByDate(recordsRef.current, pushRes.records);
+          setRecords(finalMerge.merged);
+          saveRecords(finalMerge.merged);
+        }
+        const syncedAt =
+          pushRes.updatedAt && Number.isFinite(Date.parse(pushRes.updatedAt))
+            ? pushRes.updatedAt
+            : new Date().toISOString();
+        setSettings((prev) => {
+          const next: AppSettings = { ...prev, lastSyncedAt: syncedAt };
+          saveSettings(next);
+          return next;
+        });
+        setSyncStatus('synced');
+        return;
+      }
+
+      const syncedAt =
+        pullRes.updatedAt && Number.isFinite(Date.parse(pullRes.updatedAt))
+          ? pullRes.updatedAt
+          : new Date().toISOString();
+      setSettings((prev) => {
+        const next: AppSettings = { ...prev, lastSyncedAt: syncedAt };
+        saveSettings(next);
+        return next;
+      });
+      setSyncStatus('synced');
+    })();
+  }, [settings.gasWebAppUrl, settings.gasToken]);
 
   // Auto-trigger weekly upload using fixed Asia/Taipei Sunday period key with retry & 30-min cooldown
   useEffect(() => {
@@ -231,7 +364,7 @@ export default function App() {
   const handleImportBackup = useCallback(
     (importedRecords: RecordsMap, importedSettings?: Partial<AppSettings>) => {
       setRecords((prev) => {
-        const merged = { ...prev, ...importedRecords };
+        const { merged } = mergeRecordsByDate(prev, importedRecords);
         saveRecords(merged);
         return merged;
       });
@@ -276,28 +409,49 @@ export default function App() {
                   className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border-2 text-xs font-bold whitespace-nowrap shrink-0 tabular-nums ${lightInfo.bgClass} ${lightInfo.borderClass} ${lightInfo.textClass}`}
                 >
                   {lightInfo.label} · {checkCount} 勾
+                  {currentEntry.exercised ? '（含運動 -1 抵消）' : ''}
                 </span>
               </div>
               <p
                 data-testid="status-message"
                 className={`text-xs sm:text-sm font-bold truncate ${lightInfo.textClass}`}
               >
-                <span className="sm:hidden tabular-nums">{lightInfo.shortLabel} {checkCount} 勾 · </span>
+                <span className="sm:hidden tabular-nums">
+                  {lightInfo.shortLabel} {checkCount} 勾
+                  {currentEntry.exercised ? '（運動-1）' : ''} ·{' '}
+                </span>
                 {lightInfo.message}
               </p>
             </div>
           </div>
 
-          {/* Right: Settings Button */}
-          <button
-            type="button"
-            onClick={() => setSettingsOpen(true)}
-            aria-label="設定"
-            className="btn-bouncy choice-lip min-h-[44px] px-3.5 sm:px-4 py-2 rounded-2xl bg-[#FFFDFA] border-2 border-[#DEC9B1] hover:border-[#C9AC8E] text-[#5C4B3B] font-bold text-sm inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-          >
-            <Settings className="w-4 h-4" aria-hidden="true" />
-            <span>設定</span>
-          </button>
+          {/* Right: Sync + Settings Buttons */}
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={syncing}
+              onClick={() => void handleBidirectionalSync()}
+              aria-label="立即雙向同步"
+              title={`跨裝置雙向同步（${SYNC_STATUS_LABELS[syncStatus]}）`}
+              className="btn-bouncy choice-lip min-h-[44px] min-w-[44px] px-2.5 sm:px-3.5 py-2 rounded-2xl bg-[#DCEFFA] border-2 border-[#8DC9EA] hover:bg-[#CBE6F7] text-[#235F80] font-bold text-sm inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-60"
+            >
+              <RefreshCw
+                className={`w-4 h-4 ${syncing ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              <span className="hidden sm:inline">立即雙向同步</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              aria-label="設定"
+              className="btn-bouncy choice-lip min-h-[44px] px-3 sm:px-4 py-2 rounded-2xl bg-[#FFFDFA] border-2 border-[#DEC9B1] hover:border-[#C9AC8E] text-[#5C4B3B] font-bold text-sm inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <Settings className="w-4 h-4" aria-hidden="true" />
+              <span>設定</span>
+            </button>
+          </div>
         </div>
       </header>
 
@@ -337,7 +491,21 @@ export default function App() {
                   {formatChineseDate(selectedDate)}
                 </p>
                 <p className="text-xs text-[#7E6B58] mt-0.5 tabular-nums">
-                  {isToday ? '今天' : '補記日期'} · {saveHint}
+                  {isToday ? '今天' : '補記日期'} · {saveHint} ·{' '}
+                  <span
+                    data-testid="header-sync-status"
+                    className={
+                      syncStatus === 'synced'
+                        ? 'text-[#236B4A] font-bold'
+                        : syncStatus === 'offline'
+                          ? 'text-[#964912] font-bold'
+                          : syncStatus === 'syncing'
+                            ? 'text-[#235F80] font-bold'
+                            : 'text-[#7E6B58]'
+                    }
+                  >
+                    {SYNC_STATUS_LABELS[syncStatus]}
+                  </span>
                 </p>
               </div>
 
@@ -424,7 +592,7 @@ export default function App() {
           <DailyForm entry={currentEntry} onChange={handleEntryChange} />
 
           {/* Right column: Trend Chart & Weekly Markdown Report */}
-          <div className="space-y-5 lg:sticky lg:top-[102px]">
+          <div className="min-w-0 space-y-5 lg:sticky lg:top-[102px]">
             <TrendChartCard
               records={records}
               endDate={reportEndDate}
@@ -564,7 +732,9 @@ export default function App() {
         onImportBackup={handleImportBackup}
         onClearAllRecords={handleClearAllRecords}
         onSyncCloud={handleSyncCloud}
+        onBidirectionalSync={handleBidirectionalSync}
         syncing={syncing}
+        syncStatus={syncStatus}
       />
     </div>
   );

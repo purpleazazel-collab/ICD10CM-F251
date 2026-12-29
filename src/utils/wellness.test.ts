@@ -3,18 +3,26 @@ import assert from 'node:assert/strict';
 import {
   AUTO_UPLOAD_COOLDOWN_MS,
   DEFAULT_SETTINGS,
+  LEGACY_UPDATED_AT,
+  appendQuickTag,
   buildGasGetUrl,
+  buildGasRecordsGetUrl,
   buildWeeklyReport,
   calculateCheckCount,
+  calculateRawCheckCount,
   createEmptyEntry,
   createSeedRecords,
   getLightInfo,
   getSundayKey,
   maskGasUrl,
   maybeAutoUploadWeeklyReport,
+  mergeRecordsByDate,
+  normalizeEntry,
   parseCloudSyncResponse,
+  parseRecordsSyncResponse,
   setSleepNormal,
   shouldAutoUploadWeekly,
+  summarizeEntryBrief,
   toggleSleepIssue,
   validateBackupPayload,
 } from './wellness';
@@ -91,9 +99,51 @@ test('buildWeeklyReport generates exact filename, stats, and escaped Markdown ta
   assert.equal(report.stats.lightCounts.green, 3);
   assert.equal(report.stats.lightCounts.orange, 2);
   assert.equal(report.stats.lightCounts.red, 1);
-  assert.match(report.content, /\| 2026-12-29 \| 3 \| 橘燈 \|/);
+  assert.match(report.content, /\| 2026-12-29 \| 3 \| 橘燈 \| 否 \|/);
   assert.match(report.content, /突如其來｜吵架 \/ 很累/);
   assert.match(report.content, /記得告訴醫生｜頭暈/);
+});
+
+test('exercised offsets abnormal check count by -1 and clamps at 0', () => {
+  const entry = createEmptyEntry('2026-12-29');
+  entry.exercised = true;
+  assert.equal(calculateRawCheckCount(entry), 0);
+  assert.equal(calculateCheckCount(entry), 0);
+  assert.equal(getLightInfo(calculateCheckCount(entry)).level, 'calm');
+
+  entry.mood = 'low'; // raw 1 -> final 0
+  assert.equal(calculateRawCheckCount(entry), 1);
+  assert.equal(calculateCheckCount(entry), 0);
+  assert.equal(getLightInfo(calculateCheckCount(entry)).level, 'calm');
+
+  entry.mood = 'crisis'; // raw 2
+  entry.behaviors.fear.checked = true; // raw 3
+  entry.sleep = toggleSleepIssue(entry.sleep, 'insomnia'); // raw 4 -> final 3 (orange)
+  assert.equal(calculateRawCheckCount(entry), 4);
+  assert.equal(calculateCheckCount(entry), 3);
+  assert.equal(getLightInfo(calculateCheckCount(entry)).level, 'orange');
+  assert.match(summarizeEntryBrief(entry), /含運動 -1 抵消/);
+
+  const report = buildWeeklyReport({ '2026-12-29': entry }, '2026-12-29');
+  assert.match(report.content, /\| 2026-12-29 \| 3（含運動 -1 抵消） \| 橘燈 \| 是 \|/);
+});
+
+test('appendQuickTag appends tags without duplicating existing ones', () => {
+  assert.equal(appendQuickTag('', '鏡子'), '鏡子');
+  assert.equal(appendQuickTag('鏡子', '鏡子'), '鏡子');
+  assert.equal(appendQuickTag('鏡子', '人群'), '鏡子、人群');
+  assert.equal(appendQuickTag('鏡子、人群', '人群'), '鏡子、人群');
+  assert.equal(appendQuickTag('今天看到鏡子好緊張', '鏡子'), '今天看到鏡子好緊張');
+});
+
+test('normalizeEntry defaults missing exercised field on legacy records to false', () => {
+  const legacy = {
+    date: '2026-12-20',
+    mood: 'low' as const,
+    sleep: { normal: true, issues: { earlyWake: false, insomnia: false, interrupted: false }, hours: 7 },
+  };
+  const normalized = normalizeEntry(legacy);
+  assert.equal(normalized.exercised, false);
 });
 
 test('getSundayKey uses exact Asia/Taipei calendar Sunday date without UTC off-by-one shift', () => {
@@ -318,3 +368,140 @@ test('parseCloudSyncResponse validates remote payload and optional records', () 
   assert.equal(okRes.fileCount, 4);
   assert.equal(okRes.importedCount, 6);
 });
+
+test('normalizeEntry defaults missing or invalid updatedAt to LEGACY_UPDATED_AT', () => {
+  const missing = normalizeEntry({
+    date: '2026-12-20',
+    mood: 'normal',
+    updatedAt: '',
+  });
+  assert.equal(missing.updatedAt, LEGACY_UPDATED_AT);
+
+  const invalid = normalizeEntry({
+    date: '2026-12-21',
+    mood: 'low',
+    updatedAt: 'not-a-timestamp',
+  });
+  assert.equal(invalid.updatedAt, LEGACY_UPDATED_AT);
+
+  const valid = normalizeEntry({
+    date: '2026-12-22',
+    mood: 'low',
+    updatedAt: '2026-12-22T12:00:00.000Z',
+  });
+  assert.equal(valid.updatedAt, '2026-12-22T12:00:00.000Z');
+});
+
+test('buildGasRecordsGetUrl appends action=get_records, cache-busting t, and optional token', () => {
+  const url = buildGasRecordsGetUrl(
+    'https://script.google.com/macros/s/demo123/exec',
+    1700000000999
+  );
+  assert.equal(
+    url,
+    'https://script.google.com/macros/s/demo123/exec?action=get_records&t=1700000000999'
+  );
+
+  const withToken = buildGasRecordsGetUrl(
+    'https://script.google.com/macros/s/demo123/exec?foo=bar',
+    1700000001000,
+    'secret'
+  );
+  assert.equal(
+    withToken,
+    'https://script.google.com/macros/s/demo123/exec?foo=bar&action=get_records&t=1700000001000&token=secret'
+  );
+});
+
+test('mergeRecordsByDate preserves unique dates and picks newer updatedAt without losing data', () => {
+  const localOnly = normalizeEntry({
+    ...createEmptyEntry('2026-12-01'),
+    notes: 'only local',
+    updatedAt: '2026-12-01T10:00:00.000Z',
+  });
+  const remoteOnly = normalizeEntry({
+    ...createEmptyEntry('2026-12-02'),
+    notes: 'only remote',
+    updatedAt: '2026-12-02T10:00:00.000Z',
+  });
+  const localNewer = normalizeEntry({
+    ...createEmptyEntry('2026-12-03'),
+    notes: 'local newer',
+    updatedAt: '2026-12-03T12:00:00.000Z',
+  });
+  const remoteOlder = normalizeEntry({
+    ...createEmptyEntry('2026-12-03'),
+    notes: 'remote older',
+    updatedAt: '2026-12-03T08:00:00.000Z',
+  });
+  const localLegacy = normalizeEntry({
+    ...createEmptyEntry('2026-12-04'),
+    notes: 'legacy local',
+    updatedAt: '',
+  });
+  const remoteNewer = normalizeEntry({
+    ...createEmptyEntry('2026-12-04'),
+    notes: 'remote newer',
+    updatedAt: '2026-12-04T09:00:00.000Z',
+  });
+  const localTie = normalizeEntry({
+    ...createEmptyEntry('2026-12-05'),
+    notes: 'local tie',
+    updatedAt: '2026-12-05T10:00:00.000Z',
+  });
+  const remoteTie = normalizeEntry({
+    ...createEmptyEntry('2026-12-05'),
+    notes: 'remote tie',
+    updatedAt: '2026-12-05T10:00:00.000Z',
+  });
+
+  const result = mergeRecordsByDate(
+    {
+      '2026-12-01': localOnly,
+      '2026-12-03': localNewer,
+      '2026-12-04': localLegacy,
+      '2026-12-05': localTie,
+    },
+    {
+      '2026-12-02': remoteOnly,
+      '2026-12-03': remoteOlder,
+      '2026-12-04': remoteNewer,
+      '2026-12-05': remoteTie,
+    }
+  );
+
+  assert.equal(result.merged['2026-12-01'].notes, 'only local');
+  assert.equal(result.merged['2026-12-02'].notes, 'only remote');
+  assert.equal(result.merged['2026-12-03'].notes, 'local newer');
+  assert.equal(result.merged['2026-12-04'].notes, 'remote newer');
+  assert.equal(result.merged['2026-12-05'].notes, 'local tie');
+  assert.equal(result.localNeedsPush, true);
+  assert.deepEqual(result.localNewerKeys, ['2026-12-01', '2026-12-03']);
+  assert.deepEqual(result.remoteUpdatedKeys, ['2026-12-02', '2026-12-04']);
+});
+
+test('parseRecordsSyncResponse supports status ok contract and rejects invalid payloads', () => {
+  const okRes = parseRecordsSyncResponse({
+    status: 'ok',
+    updatedAt: '2026-12-29T08:00:00.000Z',
+    records: {
+      '2026-12-29': {
+        ...createEmptyEntry('2026-12-29'),
+        mood: 'low',
+        updatedAt: '2026-12-29T07:55:00.000Z',
+      },
+      'bad-key': { foo: 'bar' },
+    },
+  });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.updatedAt, '2026-12-29T08:00:00.000Z');
+  assert.deepEqual(Object.keys(okRes.records ?? {}), ['2026-12-29']);
+
+  const failRes = parseRecordsSyncResponse({ status: 'error', error: 'unauthorized' });
+  assert.equal(failRes.ok, false);
+  assert.equal(failRes.message, 'unauthorized');
+
+  const malformed = parseRecordsSyncResponse(null);
+  assert.equal(malformed.ok, false);
+});
+

@@ -315,8 +315,15 @@ export function TrendChartCard({
       </div>
 
       {/* Canvas wrapper */}
-      <div className="relative h-64 sm:h-72 w-full" data-testid="trend-chart-container">
-        <canvas ref={canvasRef} aria-label={`近 ${range} 天異常勾數折線圖`} />
+      <div
+        className="relative h-64 sm:h-72 w-full min-w-0 max-w-full overflow-hidden"
+        data-testid="trend-chart-container"
+      >
+        <canvas
+          ref={canvasRef}
+          className="block w-full max-w-full"
+          aria-label={`近 ${range} 天異常勾數折線圖`}
+        />
       </div>
 
       {/* Quiet color-band legend (unboxed) */}

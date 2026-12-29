@@ -20,6 +20,8 @@ import {
 } from '../utils/wellness';
 import { APPS_SCRIPT_SAMPLE, downloadTextFile } from '../utils/storage';
 
+export type SyncStatus = 'idle' | 'syncing' | 'synced' | 'offline';
+
 interface SettingsModalProps {
   open: boolean;
   onClose: () => void;
@@ -29,7 +31,9 @@ interface SettingsModalProps {
   onImportBackup: (records: RecordsMap, settings?: Partial<AppSettings>) => void;
   onClearAllRecords: () => void;
   onSyncCloud: (overrideUrl?: string, overrideToken?: string) => Promise<{ ok: boolean; message: string }>;
+  onBidirectionalSync: (overrideUrl?: string, overrideToken?: string) => Promise<{ ok: boolean; message: string }>;
   syncing: boolean;
+  syncStatus: SyncStatus;
 }
 
 export function SettingsModal({
@@ -41,7 +45,9 @@ export function SettingsModal({
   onImportBackup,
   onClearAllRecords,
   onSyncCloud,
+  onBidirectionalSync,
   syncing,
+  syncStatus,
 }: SettingsModalProps) {
   const [urlInput, setUrlInput] = useState(settings.gasWebAppUrl);
   const [tokenInput, setTokenInput] = useState(settings.gasToken);
@@ -99,6 +105,12 @@ export function SettingsModal({
     setTimeout(() => setSavedToast(false), 2000);
   };
 
+  const handleBidirectionalSyncClick = async () => {
+    setSyncNotice(null);
+    const result = await onBidirectionalSync(urlInput.trim(), tokenInput.trim());
+    setSyncNotice(result);
+  };
+
   const handlePullCloud = async () => {
     setSyncNotice(null);
     const result = await onSyncCloud(urlInput.trim(), tokenInput.trim());
@@ -119,6 +131,7 @@ export function SettingsModal({
         lastSuccessPeriodKey: settings.lastSuccessPeriodKey,
         pendingPeriodKey: settings.pendingPeriodKey,
         lastFailAt: settings.lastFailAt,
+        lastSyncedAt: settings.lastSyncedAt,
       },
     };
     const dateStamp = new Date().toISOString().slice(0, 10);
@@ -178,6 +191,38 @@ export function SettingsModal({
         minute: '2-digit',
       })
     : '尚未上傳過';
+
+  const formattedLastSynced = settings.lastSyncedAt
+    ? new Date(settings.lastSyncedAt).toLocaleString('zh-TW', {
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+      })
+    : '尚未同步';
+
+  const syncStatusMeta: Record<
+    SyncStatus,
+    { label: string; className: string }
+  > = {
+    idle: {
+      label: '尚未同步',
+      className: 'bg-[#F5EBDE] text-[#7E6B58] border-[#E5D3BC]',
+    },
+    syncing: {
+      label: '同步中',
+      className: 'bg-[#DCEFFA] text-[#235F80] border-[#8DC9EA]',
+    },
+    synced: {
+      label: '已同步',
+      className: 'bg-[#E8F8F0] text-[#236B4A] border-[#96DAB8]',
+    },
+    offline: {
+      label: '離線模式使用本機快取',
+      className: 'bg-[#FFF0E2] text-[#964912] border-[#F0C195]',
+    },
+  };
 
   const hasSavedUrl = Boolean(urlInput.trim());
 
@@ -347,6 +392,39 @@ export function SettingsModal({
               </button>
             </div>
 
+            {/* Cross-device bidirectional sync summary */}
+            <div className="rounded-2xl bg-[#FAF4EC] border border-[#E5D3BC] p-3.5 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-sm font-bold text-[#5C4B3B]">跨裝置紀錄雙向同步（按日期合併）</p>
+                  <p
+                    data-testid="settings-last-synced"
+                    className="text-xs text-[#7E6B58] mt-0.5 tabular-nums"
+                  >
+                    上次同步時間：{formattedLastSynced}
+                  </p>
+                </div>
+                <span
+                  data-testid="settings-sync-status"
+                  className={`inline-flex items-center px-2.5 py-0.5 rounded-full border text-xs font-bold whitespace-nowrap ${syncStatusMeta[syncStatus].className}`}
+                >
+                  {syncStatusMeta[syncStatus].label}
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={syncing}
+                onClick={() => void handleBidirectionalSyncClick()}
+                className="btn-bouncy choice-lip w-full sm:w-auto min-h-[44px] px-4 py-2 rounded-2xl bg-[#DCEFFA] border-2 border-[#8DC9EA] text-[#235F80] font-bold text-sm inline-flex items-center justify-center gap-2 disabled:opacity-60"
+              >
+                <RefreshCw
+                  className={`w-4 h-4 ${syncing ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                {syncing ? '雙向同步中……' : '立即雙向同步'}
+              </button>
+            </div>
+
             <div className="flex flex-wrap items-center gap-2.5 pt-1">
               <button
                 type="button"
@@ -361,13 +439,13 @@ export function SettingsModal({
                 type="button"
                 disabled={syncing}
                 onClick={() => void handlePullCloud()}
-                className="btn-bouncy choice-lip min-h-[44px] px-4 py-2 rounded-2xl bg-[#DCEFFA] border-2 border-[#8DC9EA] text-[#235F80] font-bold text-sm inline-flex items-center gap-2 disabled:opacity-60"
+                className="btn-bouncy choice-lip min-h-[44px] px-4 py-2 rounded-2xl bg-[#FFF0C2] border-2 border-[#E6C56B] text-[#6B5215] font-bold text-sm inline-flex items-center gap-2 disabled:opacity-60"
               >
                 <RefreshCw
                   className={`w-4 h-4 ${syncing ? 'animate-spin' : ''}`}
                   aria-hidden="true"
                 />
-                {syncing ? '同步中……' : '拉取雲端狀態／同步紀錄'}
+                {syncing ? '讀取中……' : '拉取雲端狀態／同步紀錄'}
               </button>
 
               <button
@@ -397,7 +475,7 @@ export function SettingsModal({
               <div className="animate-pop-in rounded-2xl bg-[#FAF4EC] border border-[#E5D3BC] p-3.5 space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <p className="text-xs font-bold text-[#5C4B3B]">
-                    支援 doPost（upload_weekly_md）與 doGet（狀態拉取）
+                    支援 get_records（GET）、sync_records / upload_weekly_md（POST）
                   </p>
                   <button
                     type="button"

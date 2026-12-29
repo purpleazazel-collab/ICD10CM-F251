@@ -8,12 +8,17 @@ import {
   MoodType,
   SLEEP_ISSUE_OPTIONS,
   SleepIssueKey,
+  appendQuickTag,
+  calculateCheckCount,
+  calculateRawCheckCount,
+  hasQuickTag,
   setSleepNormal,
   toggleSleepIssue,
 } from '../utils/wellness';
 import {
   BehaviorNoteIcon,
   CareNoteIcon,
+  ExerciseSparkIcon,
   MoodCloudSunIcon,
   SleepMoonIcon,
   WarmHeartIcon,
@@ -50,6 +55,25 @@ export function DailyForm({ entry, onChange }: DailyFormProps) {
       },
     });
   };
+
+  const applyQuickTag = (key: BehaviorKey, tag: string) => {
+    const prev = entry.behaviors[key];
+    const nextNote = appendQuickTag(prev.note, tag);
+    onChange({
+      ...entry,
+      behaviors: {
+        ...entry.behaviors,
+        [key]: { ...prev, checked: true, note: nextNote },
+      },
+    });
+  };
+
+  const toggleExercised = () => {
+    onChange({ ...entry, exercised: !entry.exercised });
+  };
+
+  const rawCheckCount = calculateRawCheckCount(entry);
+  const finalCheckCount = calculateCheckCount(entry);
 
   const updateBehaviorAmount = (amount: string) => {
     onChange({
@@ -258,6 +282,46 @@ export function DailyForm({ entry, onChange }: DailyFormProps) {
                         </div>
                       )}
                     </div>
+
+                    {opt.quickTags && opt.quickTags.length > 0 && (
+                      <div
+                        className="flex flex-wrap items-center gap-1.5 pt-0.5"
+                        aria-label={`${opt.label} 常用選項`}
+                      >
+                        <span className="text-[11px] font-bold text-[#9C8269] mr-0.5">
+                          常用：
+                        </span>
+                        {opt.quickTags.map((tag, idx) => {
+                          const selected = hasQuickTag(item.note, tag);
+                          const pastelStyles = [
+                            selected
+                              ? 'bg-[#DCEFFA] border-[#78BCE2] text-[#1E5878]'
+                              : 'bg-[#F0F8FD] border-[#C5E3F5] text-[#2B6B8E] hover:bg-[#DCEFFA]',
+                            selected
+                              ? 'bg-[#FFE2C7] border-[#E8985B] text-[#8E430F]'
+                              : 'bg-[#FFF3E8] border-[#F4D0B0] text-[#964912] hover:bg-[#FFE2C7]',
+                            selected
+                              ? 'bg-[#FFD5E0] border-[#E67D9A] text-[#8A2442]'
+                              : 'bg-[#FFF0F4] border-[#F5C5D2] text-[#A03454] hover:bg-[#FFD5E0]',
+                            selected
+                              ? 'bg-[#D1F1E1] border-[#6CC499] text-[#1D5E40]'
+                              : 'bg-[#EDF9F3] border-[#B8E6D0] text-[#236B4A] hover:bg-[#D1F1E1]',
+                          ];
+                          const tone = pastelStyles[idx % pastelStyles.length];
+                          return (
+                            <button
+                              key={tag}
+                              type="button"
+                              aria-pressed={selected}
+                              onClick={() => applyQuickTag(opt.key, tag)}
+                              className={`btn-bouncy min-h-[34px] px-3 py-1 rounded-full border text-xs font-bold whitespace-nowrap transition-colors ${tone}`}
+                            >
+                              {selected ? `✓ ${tag}` : `+ ${tag}`}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>
@@ -356,6 +420,57 @@ export function DailyForm({ entry, onChange }: DailyFormProps) {
             <span>16 小時</span>
           </div>
         </div>
+      </section>
+
+      {/* Exercise Offset Card (-1 check, clamped at 0) */}
+      <section className="storybook-card p-5 sm:p-6" aria-labelledby="exercise-heading">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <ExerciseSparkIcon className="w-11 h-11 shrink-0" />
+            <div className="min-w-0">
+              <h2 id="exercise-heading" className="text-lg sm:text-xl font-bold text-[#5C4B3B]">
+                運動抵消
+              </h2>
+              <p className="text-xs sm:text-sm text-[#7E6B58]">
+                有運動就能幫身體加點分（最低為 0 勾）
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            role="checkbox"
+            aria-checked={entry.exercised}
+            data-testid="exercise-toggle"
+            onClick={toggleExercised}
+            className={`btn-bouncy choice-lip min-h-[50px] px-4 py-2.5 rounded-2xl border-2 text-sm font-bold inline-flex items-center gap-2.5 whitespace-nowrap shrink-0 ${
+              entry.exercised
+                ? 'bg-[#D1F1E1] border-[#6CC499] text-[#1D5E40]'
+                : 'bg-[#FFFDF9] border-[#EADBC8] text-[#5C4B3B] hover:border-[#A9DFC4]'
+            }`}
+          >
+            <span
+              className={`w-6 h-6 rounded-lg border-2 flex items-center justify-center shrink-0 ${
+                entry.exercised
+                  ? 'bg-[#FFFDFA] border-[#5BB68B] text-[#1D5E40]'
+                  : 'bg-[#FAF4EC] border-[#DEC9B1] text-transparent'
+              }`}
+              aria-hidden="true"
+            >
+              <Check className="w-4 h-4 stroke-[3]" />
+            </span>
+            <span>今日有運動（可抵消 1 個異常勾勾）</span>
+          </button>
+        </div>
+
+        {entry.exercised && (
+          <p
+            data-testid="exercise-offset-note"
+            className="animate-pop-in mt-3 pt-3 border-t border-dashed border-[#CBE9D8] text-xs sm:text-sm font-bold text-[#236B4A] tabular-nums"
+          >
+            原 {rawCheckCount} 勾 → 最終 {finalCheckCount} 勾（含運動 -1 抵消）
+          </p>
+        )}
       </section>
 
       {/* Section 4: 藥物與回診備註 */}

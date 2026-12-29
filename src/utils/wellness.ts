@@ -28,6 +28,7 @@ export interface DailyEntry {
     hours: number | null;
   };
   medication: MedicationStatus;
+  exercised: boolean;
   notes: string;
   updatedAt: string;
 }
@@ -44,6 +45,7 @@ export interface AppSettings {
   lastSuccessPeriodKey: string | null; // Sunday YYYY-MM-DD (Asia/Taipei)
   pendingPeriodKey: string | null; // Failed or missed Sunday YYYY-MM-DD awaiting retry
   lastFailAt: number | null; // Epoch ms of last failed auto-upload
+  lastSyncedAt: string | null; // ISO timestamp of last successful cross-device sync
 }
 
 export type LightLevel = 'calm' | 'green' | 'orange' | 'red';
@@ -85,16 +87,19 @@ export const BEHAVIOR_OPTIONS: Array<{
   label: string;
   placeholder: string;
   hasAmount?: boolean;
+  quickTags?: string[];
 }> = [
   {
     key: 'fear',
     label: '害怕的東西',
     placeholder: '選填：寫下今天讓你感到害怕的事物或畫面',
+    quickTags: ['鏡子', '人群', '面試', '帳單'],
   },
   {
     key: 'avoid',
     label: '不敢做的事',
     placeholder: '選填：寫下今天想逃避或不敢面對的事',
+    quickTags: ['怕遭窺視影響私密行為'],
   },
   {
     key: 'secret',
@@ -111,6 +116,7 @@ export const BEHAVIOR_OPTIONS: Array<{
     key: 'otherAnomaly',
     label: '其他異常／思覺相關症狀',
     placeholder: '選填：幻聽、多疑等備註',
+    quickTags: ['逃跑', '大量唸經', '發呆'],
   },
 ];
 
@@ -142,9 +148,11 @@ export const DEFAULT_SETTINGS: AppSettings = {
   lastSuccessPeriodKey: null,
   pendingPeriodKey: null,
   lastFailAt: null,
+  lastSyncedAt: null,
 };
 
 export const AUTO_UPLOAD_COOLDOWN_MS = 30 * 60 * 1000;
+export const LEGACY_UPDATED_AT = '1970-01-01T00:00:00.000Z';
 
 export function getLocalDateString(date: Date = new Date()): string {
   const y = date.getFullYear();
@@ -215,9 +223,40 @@ export function createEmptyEntry(date: string): DailyEntry {
       hours: 7,
     },
     medication: 'unset',
+    exercised: false,
     notes: '',
     updatedAt: '',
   };
+}
+
+export function appendQuickTag(currentNote: string, tag: string): string {
+  const cleanTag = tag.trim();
+  if (!cleanTag) return currentNote;
+  const trimmed = currentNote.trim();
+  if (!trimmed) return cleanTag;
+
+  const tokens = trimmed
+    .split(/[、,，;；\n]+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+
+  if (tokens.includes(cleanTag)) {
+    return currentNote;
+  }
+
+  // Also avoid duplicate substring when user already typed the exact phrase inline
+  if (trimmed.includes(cleanTag)) {
+    return currentNote;
+  }
+
+  const endsWithSeparator = /[、,，;；\s]$/.test(currentNote);
+  return endsWithSeparator ? `${currentNote}${cleanTag}` : `${trimmed}、${cleanTag}`;
+}
+
+export function hasQuickTag(currentNote: string, tag: string): boolean {
+  const cleanTag = tag.trim();
+  if (!cleanTag || !currentNote.trim()) return false;
+  return currentNote.includes(cleanTag);
 }
 
 export function setSleepNormal(sleep: DailyEntry['sleep']): DailyEntry['sleep'] {
@@ -249,7 +288,7 @@ export function toggleSleepIssue(
   };
 }
 
-export function calculateCheckCount(entry: DailyEntry | undefined): number {
+export function calculateRawCheckCount(entry: DailyEntry | undefined): number {
   if (!entry) return 0;
   let total = 0;
 
@@ -271,6 +310,12 @@ export function calculateCheckCount(entry: DailyEntry | undefined): number {
   }
 
   return total;
+}
+
+export function calculateCheckCount(entry: DailyEntry | undefined): number {
+  if (!entry) return 0;
+  const raw = calculateRawCheckCount(entry);
+  return entry.exercised ? Math.max(0, raw - 1) : raw;
 }
 
 export function getLightInfo(count: number): LightInfo {
@@ -375,7 +420,10 @@ export function summarizeEntryBrief(entry: DailyEntry | undefined): string {
   const behaviorCount = BEHAVIOR_OPTIONS.filter(
     (opt) => entry.behaviors[opt.key]?.checked
   ).length;
-  const parts = [`${light.shortLabel}（${count} 勾）`, `情緒：${getMoodLabel(entry.mood)}`];
+  const countText = entry.exercised
+    ? `${light.shortLabel}（${count} 勾，含運動 -1 抵消）`
+    : `${light.shortLabel}（${count} 勾）`;
+  const parts = [countText, `情緒：${getMoodLabel(entry.mood)}`];
   if (behaviorCount > 0) parts.push(`行為：${behaviorCount} 項`);
   if (!entry.sleep.normal) {
     const issues = SLEEP_ISSUE_OPTIONS.filter((o) => entry.sleep.issues[o.key]).map(
@@ -441,11 +489,14 @@ export function buildWeeklyReport(
           ? `${getMoodLabel(entry.mood)}（觸發：${entry.moodTrigger.trim()}）`
           : getMoodLabel(entry.mood);
 
+      const checkCell = entry.exercised ? `${checks}（含運動 -1 抵消）` : String(checks);
+      const exerciseCell = entry.exercised ? '是' : '否';
+
       rows.push(
-        `| ${date} | ${checks} | ${light.label} | ${escapeMarkdownCell(moodText)} | ${escapeMarkdownCell(summarizeBehaviors(entry))} | ${escapeMarkdownCell(summarizeSleep(entry))} | ${escapeMarkdownCell(getMedicationLabel(entry.medication))} | ${escapeMarkdownCell(entry.notes)} |`
+        `| ${date} | ${checkCell} | ${light.label} | ${exerciseCell} | ${escapeMarkdownCell(moodText)} | ${escapeMarkdownCell(summarizeBehaviors(entry))} | ${escapeMarkdownCell(summarizeSleep(entry))} | ${escapeMarkdownCell(getMedicationLabel(entry.medication))} | ${escapeMarkdownCell(entry.notes)} |`
       );
     } else {
-      rows.push(`| ${date} | — | 未紀錄 | — | — | — | — | — |`);
+      rows.push(`| ${date} | — | 未紀錄 | — | — | — | — | — | — |`);
     }
   }
 
@@ -480,8 +531,8 @@ export function buildWeeklyReport(
     ``,
     `## 每日明細`,
     ``,
-    `| 日期 | 異常勾數 | 燈號 | 情緒 | 行為摘要 | 睡眠 | 服藥狀況 | 備註 |`,
-    `| --- | :---: | --- | --- | --- | --- | --- | --- |`,
+    `| 日期 | 異常勾數 | 燈號 | 運動 | 情緒 | 行為摘要 | 睡眠 | 服藥狀況 | 備註 |`,
+    `| --- | :---: | --- | :---: | --- | --- | --- | --- | --- |`,
     ...rows,
     ``,
     `> 若近一週出現多次橘燈或紅燈，建議將此份紀錄帶去與信任的親友或醫師一起討論喔。`,
@@ -703,8 +754,14 @@ export function normalizeEntry(raw: Partial<DailyEntry> & { date: string }): Dai
       raw.medication === 'sideEffect'
         ? raw.medication
         : 'unset',
+    exercised: Boolean(raw.exercised),
     notes: typeof raw.notes === 'string' ? raw.notes : '',
-    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
+    updatedAt:
+      typeof raw.updatedAt === 'string' &&
+      raw.updatedAt.trim() &&
+      Number.isFinite(Date.parse(raw.updatedAt))
+        ? raw.updatedAt
+        : LEGACY_UPDATED_AT,
   };
 }
 
@@ -742,6 +799,131 @@ export function buildGasGetUrl(
     parsed.searchParams.set('token', token.trim());
   }
   return parsed.toString();
+}
+
+export function buildGasRecordsGetUrl(
+  baseUrl: string,
+  timestamp: number = Date.now(),
+  token?: string
+): string {
+  const parsed = new URL(baseUrl.trim());
+  parsed.searchParams.set('action', 'get_records');
+  parsed.searchParams.set('t', String(timestamp));
+  if (token && token.trim()) {
+    parsed.searchParams.set('token', token.trim());
+  }
+  return parsed.toString();
+}
+
+export function getRecordUpdatedAtMs(entry: Pick<DailyEntry, 'updatedAt'>): number {
+  if (!entry.updatedAt || typeof entry.updatedAt !== 'string') return 0;
+  const parsed = Date.parse(entry.updatedAt);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+export interface MergeResult {
+  merged: RecordsMap;
+  localNeedsPush: boolean;
+  remoteUpdatedKeys: string[];
+  localNewerKeys: string[];
+}
+
+/**
+ * Merges local and remote daily records keyed by YYYY-MM-DD.
+ * Entries present on only one side are preserved.
+ * Entries present on both sides keep whichever has the newer updatedAt timestamp
+ * (missing/invalid updatedAt falls back to 1970-01-01T00:00:00.000Z).
+ */
+export function mergeRecordsByDate(
+  localRecords: RecordsMap,
+  remoteRecords: RecordsMap
+): MergeResult {
+  const allKeys = new Set([
+    ...Object.keys(localRecords),
+    ...Object.keys(remoteRecords),
+  ]);
+  const merged: RecordsMap = {};
+  const remoteUpdatedKeys: string[] = [];
+  const localNewerKeys: string[] = [];
+
+  for (const key of allKeys) {
+    const localRaw = localRecords[key];
+    const remoteRaw = remoteRecords[key];
+    const localEntry = localRaw ? normalizeEntry({ ...localRaw, date: key }) : undefined;
+    const remoteEntry = remoteRaw ? normalizeEntry({ ...remoteRaw, date: key }) : undefined;
+
+    if (localEntry && !remoteEntry) {
+      merged[key] = localEntry;
+      localNewerKeys.push(key);
+    } else if (!localEntry && remoteEntry) {
+      merged[key] = remoteEntry;
+      remoteUpdatedKeys.push(key);
+    } else if (localEntry && remoteEntry) {
+      const localMs = getRecordUpdatedAtMs(localEntry);
+      const remoteMs = getRecordUpdatedAtMs(remoteEntry);
+      if (remoteMs > localMs) {
+        merged[key] = remoteEntry;
+        remoteUpdatedKeys.push(key);
+      } else {
+        merged[key] = localEntry;
+        if (localMs > remoteMs) {
+          localNewerKeys.push(key);
+        }
+      }
+    }
+  }
+
+  return {
+    merged,
+    localNeedsPush: localNewerKeys.length > 0,
+    remoteUpdatedKeys: remoteUpdatedKeys.sort(),
+    localNewerKeys: localNewerKeys.sort(),
+  };
+}
+
+export interface RecordsSyncApiResponse {
+  ok: boolean;
+  records?: RecordsMap;
+  updatedAt?: string | null;
+  message?: string;
+}
+
+export function normalizeRecordsMap(raw: unknown): RecordsMap {
+  if (!raw || typeof raw !== 'object') return {};
+  const valid: RecordsMap = {};
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(key) && isValidEntry(val)) {
+      valid[key] = normalizeEntry({ ...val, date: key });
+    }
+  }
+  return valid;
+}
+
+export function parseRecordsSyncResponse(raw: unknown): RecordsSyncApiResponse {
+  if (!raw || typeof raw !== 'object') {
+    return { ok: false, message: '雲端同步回傳格式無法辨識。' };
+  }
+  const obj = raw as Record<string, unknown>;
+  const isSuccess = obj.status === 'ok' || obj.ok === true;
+  if (!isSuccess) {
+    return {
+      ok: false,
+      message:
+        typeof obj.error === 'string'
+          ? obj.error
+          : typeof obj.message === 'string'
+            ? obj.message
+            : '雲端拒絕同步請求。',
+    };
+  }
+
+  const records =
+    obj.records && typeof obj.records === 'object'
+      ? normalizeRecordsMap(obj.records)
+      : {};
+  const updatedAt = typeof obj.updatedAt === 'string' ? obj.updatedAt : null;
+
+  return { ok: true, records, updatedAt };
 }
 
 export interface CloudSyncSummary {
@@ -863,6 +1045,9 @@ export function validateBackupPayload(raw: unknown): {
         : {}),
       ...(typeof s.lastFailAt === 'number' || s.lastFailAt === null
         ? { lastFailAt: s.lastFailAt as number | null }
+        : {}),
+      ...(typeof s.lastSyncedAt === 'string' || s.lastSyncedAt === null
+        ? { lastSyncedAt: s.lastSyncedAt as string | null }
         : {}),
     };
   }
