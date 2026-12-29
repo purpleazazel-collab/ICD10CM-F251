@@ -1,0 +1,709 @@
+export type MoodType = 'normal' | 'low' | 'crisis';
+
+export type BehaviorKey =
+  | 'fear'
+  | 'avoid'
+  | 'secret'
+  | 'spending'
+  | 'otherAnomaly';
+
+export type SleepIssueKey = 'earlyWake' | 'insomnia' | 'interrupted';
+
+export type MedicationStatus = 'unset' | 'onTime' | 'missed' | 'sideEffect';
+
+export interface BehaviorItem {
+  checked: boolean;
+  note: string;
+  amount?: string; // Used for 'spending'
+}
+
+export interface DailyEntry {
+  date: string; // YYYY-MM-DD
+  mood: MoodType;
+  moodTrigger: string; // Shown when mood === 'crisis'
+  behaviors: Record<BehaviorKey, BehaviorItem>;
+  sleep: {
+    normal: boolean;
+    issues: Record<SleepIssueKey, boolean>;
+    hours: number | null;
+  };
+  medication: MedicationStatus;
+  notes: string;
+  updatedAt: string;
+}
+
+export type RecordsMap = Record<string, DailyEntry>;
+
+export interface AppSettings {
+  gasWebAppUrl: string;
+  autoUploadWeekly: boolean;
+  lastUploadAt: string | null;
+  lastUploadFilename: string | null;
+  lastUploadDateKey: string | null; // YYYY-MM-DD when last uploaded
+}
+
+export type LightLevel = 'calm' | 'green' | 'orange' | 'red';
+
+export interface LightInfo {
+  level: LightLevel;
+  label: string;
+  shortLabel: string;
+  message: string;
+  bgClass: string;
+  borderClass: string;
+  textClass: string;
+  accentHex: string;
+  softHex: string;
+}
+
+export interface WeeklyStats {
+  totalDays: number;
+  recordedDays: number;
+  lightCounts: Record<LightLevel, number>;
+  avgSleepHours: number | null;
+  maxChecks: number;
+  totalChecks: number;
+}
+
+export const MOOD_OPTIONS: Array<{
+  value: MoodType;
+  label: string;
+  subtitle: string;
+  points: number;
+}> = [
+  { value: 'normal', label: '正常', subtitle: '心情平穩', points: 0 },
+  { value: 'low', label: '低（有哭泣）', subtitle: '覺得難過低落', points: 1 },
+  { value: 'crisis', label: '危（想自傷）', subtitle: '需要被好好接住', points: 2 },
+];
+
+export const BEHAVIOR_OPTIONS: Array<{
+  key: BehaviorKey;
+  label: string;
+  placeholder: string;
+  hasAmount?: boolean;
+}> = [
+  {
+    key: 'fear',
+    label: '害怕的東西',
+    placeholder: '選填：寫下今天讓你感到害怕的事物或畫面',
+  },
+  {
+    key: 'avoid',
+    label: '不敢做的事',
+    placeholder: '選填：寫下今天想逃避或不敢面對的事',
+  },
+  {
+    key: 'secret',
+    label: '不能說的事',
+    placeholder: '選填：放在心裡、不太想說出口的事',
+  },
+  {
+    key: 'spending',
+    label: '亂花錢',
+    placeholder: '選填：買了什麼東西或當時的想法',
+    hasAmount: true,
+  },
+  {
+    key: 'otherAnomaly',
+    label: '其他異常／思覺相關症狀',
+    placeholder: '選填：幻聽、多疑等備註',
+  },
+];
+
+export const SLEEP_ISSUE_OPTIONS: Array<{
+  key: SleepIssueKey;
+  label: string;
+}> = [
+  { key: 'earlyWake', label: '早起' },
+  { key: 'insomnia', label: '失眠' },
+  { key: 'interrupted', label: '睡眠中斷' },
+];
+
+export const MEDICATION_OPTIONS: Array<{
+  value: MedicationStatus;
+  label: string;
+}> = [
+  { value: 'onTime', label: '已按時' },
+  { value: 'missed', label: '漏服' },
+  { value: 'sideEffect', label: '自覺有副作用' },
+];
+
+export const DEFAULT_SETTINGS: AppSettings = {
+  gasWebAppUrl: '',
+  autoUploadWeekly: false,
+  lastUploadAt: null,
+  lastUploadFilename: null,
+  lastUploadDateKey: null,
+};
+
+export function getLocalDateString(date: Date = new Date()): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function parseLocalDate(dateStr: string): Date {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  return new Date(y, (m || 1) - 1, d || 1, 12, 0, 0, 0);
+}
+
+export function shiftDateString(dateStr: string, days: number): string {
+  const date = parseLocalDate(dateStr);
+  date.setDate(date.getDate() + days);
+  return getLocalDateString(date);
+}
+
+export function getDateRangeEndingAt(endDateStr: string, count: number): string[] {
+  const result: string[] = [];
+  for (let i = count - 1; i >= 0; i--) {
+    result.push(shiftDateString(endDateStr, -i));
+  }
+  return result;
+}
+
+export function formatShortDate(dateStr: string): string {
+  const [, m, d] = dateStr.split('-');
+  return `${Number(m)}/${Number(d)}`;
+}
+
+export function formatChineseDate(dateStr: string): string {
+  const date = parseLocalDate(dateStr);
+  const weekdays = ['日', '一', '二', '三', '四', '五', '六'];
+  const y = date.getFullYear();
+  const m = date.getMonth() + 1;
+  const d = date.getDate();
+  const w = weekdays[date.getDay()];
+  return `${y} 年 ${m} 月 ${d} 日（週${w}）`;
+}
+
+export function getWeekdayLabel(dateStr: string): string {
+  const date = parseLocalDate(dateStr);
+  const weekdays = ['日', '一', '二', '三', '四', '五', '六'];
+  return `週${weekdays[date.getDay()]}`;
+}
+
+export function createEmptyEntry(date: string): DailyEntry {
+  return {
+    date,
+    mood: 'normal',
+    moodTrigger: '',
+    behaviors: {
+      fear: { checked: false, note: '' },
+      avoid: { checked: false, note: '' },
+      secret: { checked: false, note: '' },
+      spending: { checked: false, note: '', amount: '' },
+      otherAnomaly: { checked: false, note: '' },
+    },
+    sleep: {
+      normal: true,
+      issues: {
+        earlyWake: false,
+        insomnia: false,
+        interrupted: false,
+      },
+      hours: 7,
+    },
+    medication: 'unset',
+    notes: '',
+    updatedAt: '',
+  };
+}
+
+export function setSleepNormal(sleep: DailyEntry['sleep']): DailyEntry['sleep'] {
+  return {
+    ...sleep,
+    normal: true,
+    issues: {
+      earlyWake: false,
+      insomnia: false,
+      interrupted: false,
+    },
+  };
+}
+
+export function toggleSleepIssue(
+  sleep: DailyEntry['sleep'],
+  issue: SleepIssueKey
+): DailyEntry['sleep'] {
+  const nextIssues = {
+    ...sleep.issues,
+    [issue]: !sleep.issues[issue],
+  };
+  const hasAnyIssue =
+    nextIssues.earlyWake || nextIssues.insomnia || nextIssues.interrupted;
+  return {
+    ...sleep,
+    normal: !hasAnyIssue,
+    issues: nextIssues,
+  };
+}
+
+export function calculateCheckCount(entry: DailyEntry | undefined): number {
+  if (!entry) return 0;
+  let total = 0;
+
+  if (entry.mood === 'low') total += 1;
+  else if (entry.mood === 'crisis') total += 2;
+
+  for (const opt of BEHAVIOR_OPTIONS) {
+    if (entry.behaviors[opt.key]?.checked) {
+      total += 1;
+    }
+  }
+
+  if (!entry.sleep.normal) {
+    for (const opt of SLEEP_ISSUE_OPTIONS) {
+      if (entry.sleep.issues[opt.key]) {
+        total += 1;
+      }
+    }
+  }
+
+  return total;
+}
+
+export function getLightInfo(count: number): LightInfo {
+  if (count <= 0) {
+    return {
+      level: 'calm',
+      label: '白/淺藍燈',
+      shortLabel: '淺藍燈',
+      message: '狀態平穩，很棒喔！',
+      bgClass: 'bg-[#EBF7FD]',
+      borderClass: 'border-[#9AD3F0]',
+      textClass: 'text-[#235F80]',
+      accentHex: '#4BA6D4',
+      softHex: '#DCEFFA',
+    };
+  }
+  if (count <= 2) {
+    return {
+      level: 'green',
+      label: '綠燈',
+      shortLabel: '綠燈',
+      message: '輕微波動，記得多喝水休息',
+      bgClass: 'bg-[#E8F8F0]',
+      borderClass: 'border-[#96DAB8]',
+      textClass: 'text-[#236B4A]',
+      accentHex: '#44B582',
+      softHex: '#D1F1E1',
+    };
+  }
+  if (count === 3) {
+    return {
+      level: 'orange',
+      label: '橘燈',
+      shortLabel: '橘燈',
+      message: '留意警訊，放慢腳步並多觀察',
+      bgClass: 'bg-[#FFF0E2]',
+      borderClass: 'border-[#F7BA86]',
+      textClass: 'text-[#964912]',
+      accentHex: '#E8853D',
+      softHex: '#FFE2C7',
+    };
+  }
+  return {
+    level: 'red',
+    label: '紅燈',
+    shortLabel: '紅燈',
+    message: '高度警戒，建議聯繫信任的家人或提早回診評估',
+    bgClass: 'bg-[#FFEBF0]',
+    borderClass: 'border-[#F2A3B8]',
+    textClass: 'text-[#942B49]',
+    accentHex: '#DE587C',
+    softHex: '#FFD5E0',
+  };
+}
+
+export function getMoodLabel(mood: MoodType): string {
+  return MOOD_OPTIONS.find((m) => m.value === mood)?.label ?? '正常';
+}
+
+export function getMedicationLabel(status: MedicationStatus): string {
+  if (status === 'unset') return '未填寫';
+  return MEDICATION_OPTIONS.find((m) => m.value === status)?.label ?? '未填寫';
+}
+
+export function summarizeBehaviors(entry: DailyEntry): string {
+  const parts: string[] = [];
+  for (const opt of BEHAVIOR_OPTIONS) {
+    const item = entry.behaviors[opt.key];
+    if (item?.checked) {
+      let text = opt.label;
+      const details: string[] = [];
+      if (item.note.trim()) details.push(item.note.trim());
+      if (opt.hasAmount && item.amount?.trim()) {
+        details.push(`約 ${item.amount.trim()} 元`);
+      }
+      if (details.length > 0) {
+        text += `（${details.join('，')}）`;
+      }
+      parts.push(text);
+    }
+  }
+  return parts.length > 0 ? parts.join('；') : '無';
+}
+
+export function summarizeSleep(entry: DailyEntry): string {
+  const issues = entry.sleep.normal
+    ? []
+    : SLEEP_ISSUE_OPTIONS.filter((opt) => entry.sleep.issues[opt.key]).map(
+        (opt) => opt.label
+      );
+  const statusText = issues.length > 0 ? `異常：${issues.join('、')}` : '正常';
+  if (entry.sleep.hours !== null && Number.isFinite(entry.sleep.hours)) {
+    return `${statusText}（約 ${entry.sleep.hours} 小時）`;
+  }
+  return statusText;
+}
+
+export function summarizeEntryBrief(entry: DailyEntry | undefined): string {
+  if (!entry) return '尚未填寫紀錄';
+  const count = calculateCheckCount(entry);
+  const light = getLightInfo(count);
+  const behaviorCount = BEHAVIOR_OPTIONS.filter(
+    (opt) => entry.behaviors[opt.key]?.checked
+  ).length;
+  const parts = [`${light.shortLabel}（${count} 勾）`, `情緒：${getMoodLabel(entry.mood)}`];
+  if (behaviorCount > 0) parts.push(`行為：${behaviorCount} 項`);
+  if (!entry.sleep.normal) {
+    const issues = SLEEP_ISSUE_OPTIONS.filter((o) => entry.sleep.issues[o.key]).map(
+      (o) => o.label
+    );
+    if (issues.length > 0) parts.push(`睡眠：${issues.join('、')}`);
+  } else if (entry.sleep.hours !== null) {
+    parts.push(`睡 ${entry.sleep.hours} 小時`);
+  }
+  return parts.join(' · ');
+}
+
+function escapeMarkdownCell(text: string): string {
+  return text.replaceAll('|', '｜').replaceAll(/\r?\n/g, ' / ').trim() || '—';
+}
+
+export function buildWeeklyReport(
+  records: RecordsMap,
+  endDateStr: string
+): {
+  filename: string;
+  content: string;
+  stats: WeeklyStats;
+  startDate: string;
+  endDate: string;
+} {
+  const dates = getDateRangeEndingAt(endDateStr, 7);
+  const startDate = dates[0];
+  const endDate = dates[dates.length - 1];
+  const filename = `身心紀錄週報_${startDate}_至_${endDate}.md`;
+
+  const lightCounts: Record<LightLevel, number> = {
+    calm: 0,
+    green: 0,
+    orange: 0,
+    red: 0,
+  };
+
+  let recordedDays = 0;
+  let sleepSum = 0;
+  let sleepCount = 0;
+  let maxChecks = 0;
+  let totalChecks = 0;
+
+  const rows: string[] = [];
+
+  for (const date of dates) {
+    const entry = records[date];
+    if (entry) {
+      recordedDays += 1;
+      const checks = calculateCheckCount(entry);
+      const light = getLightInfo(checks);
+      lightCounts[light.level] += 1;
+      totalChecks += checks;
+      if (checks > maxChecks) maxChecks = checks;
+      if (entry.sleep.hours !== null && Number.isFinite(entry.sleep.hours)) {
+        sleepSum += entry.sleep.hours;
+        sleepCount += 1;
+      }
+
+      const moodText =
+        entry.mood === 'crisis' && entry.moodTrigger.trim()
+          ? `${getMoodLabel(entry.mood)}（觸發：${entry.moodTrigger.trim()}）`
+          : getMoodLabel(entry.mood);
+
+      rows.push(
+        `| ${date} | ${checks} | ${light.label} | ${escapeMarkdownCell(moodText)} | ${escapeMarkdownCell(summarizeBehaviors(entry))} | ${escapeMarkdownCell(summarizeSleep(entry))} | ${escapeMarkdownCell(getMedicationLabel(entry.medication))} | ${escapeMarkdownCell(entry.notes)} |`
+      );
+    } else {
+      rows.push(`| ${date} | — | 未紀錄 | — | — | — | — | — |`);
+    }
+  }
+
+  const avgSleepHours =
+    sleepCount > 0 ? Math.round((sleepSum / sleepCount) * 10) / 10 : null;
+
+  const stats: WeeklyStats = {
+    totalDays: 7,
+    recordedDays,
+    lightCounts,
+    avgSleepHours,
+    maxChecks,
+    totalChecks,
+  };
+
+  const lines = [
+    `# 暖暖身心日記｜每週身心紀錄報表`,
+    ``,
+    `- 報表期間：${startDate} 至 ${endDate}`,
+    `- 已紀錄天數：${recordedDays} / 7 天`,
+    ``,
+    `## 本週統計摘要`,
+    ``,
+    `| 指標 | 數值 |`,
+    `| --- | --- |`,
+    `| 白/淺藍燈天數（0 勾） | ${lightCounts.calm} 天 |`,
+    `| 綠燈天數（1–2 勾） | ${lightCounts.green} 天 |`,
+    `| 橘燈天數（3 勾） | ${lightCounts.orange} 天 |`,
+    `| 紅燈天數（4 勾以上） | ${lightCounts.red} 天 |`,
+    `| 平均睡眠時數 | ${avgSleepHours !== null ? `${avgSleepHours} 小時` : '尚無資料'} |`,
+    `| 最高異常勾數 | ${recordedDays > 0 ? `${maxChecks} 勾` : '尚無資料'} |`,
+    ``,
+    `## 每日明細`,
+    ``,
+    `| 日期 | 異常勾數 | 燈號 | 情緒 | 行為摘要 | 睡眠 | 服藥狀況 | 備註 |`,
+    `| --- | :---: | --- | --- | --- | --- | --- | --- |`,
+    ...rows,
+    ``,
+    `> 若近一週出現多次橘燈或紅燈，建議將此份紀錄帶去與信任的親友或醫師一起討論喔。`,
+  ];
+
+  return {
+    filename,
+    content: lines.join('\n'),
+    stats,
+    startDate,
+    endDate,
+  };
+}
+
+export function shouldAutoUploadWeekly(
+  settings: AppSettings,
+  now: Date = new Date()
+): boolean {
+  if (!settings.autoUploadWeekly) return false;
+  if (!settings.gasWebAppUrl.trim()) return false;
+
+  const todayKey = getLocalDateString(now);
+  if (settings.lastUploadDateKey === todayKey) return false;
+
+  // Never uploaded before: trigger on Sunday or immediately when enabled
+  if (!settings.lastUploadAt) {
+    return true;
+  }
+
+  const lastUpload = new Date(settings.lastUploadAt);
+  if (Number.isNaN(lastUpload.getTime())) {
+    return true;
+  }
+
+  const isSunday = now.getDay() === 0;
+  const elapsedMs = now.getTime() - lastUpload.getTime();
+  const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
+
+  return isSunday || elapsedMs >= sevenDaysMs;
+}
+
+export function isValidEntry(value: unknown): value is DailyEntry {
+  if (!value || typeof value !== 'object') return false;
+  const v = value as Record<string, unknown>;
+  if (typeof v.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(v.date)) {
+    return false;
+  }
+  if (!['normal', 'low', 'crisis'].includes(v.mood as string)) return false;
+  if (!v.behaviors || typeof v.behaviors !== 'object') return false;
+  if (!v.sleep || typeof v.sleep !== 'object') return false;
+  return true;
+}
+
+export function normalizeEntry(raw: Partial<DailyEntry> & { date: string }): DailyEntry {
+  const base = createEmptyEntry(raw.date);
+  const rawBehaviors = (raw.behaviors ?? {}) as Partial<DailyEntry['behaviors']>;
+  const behaviors = { ...base.behaviors };
+  for (const opt of BEHAVIOR_OPTIONS) {
+    const item = rawBehaviors[opt.key];
+    if (item && typeof item === 'object') {
+      behaviors[opt.key] = {
+        checked: Boolean(item.checked),
+        note: typeof item.note === 'string' ? item.note : '',
+        ...(opt.hasAmount
+          ? { amount: typeof item.amount === 'string' ? item.amount : '' }
+          : {}),
+      };
+    }
+  }
+
+  const rawSleep = raw.sleep ?? base.sleep;
+  const rawIssues = (rawSleep.issues ?? {}) as Partial<DailyEntry['sleep']['issues']>;
+  const issues = {
+    earlyWake: Boolean(rawIssues.earlyWake),
+    insomnia: Boolean(rawIssues.insomnia),
+    interrupted: Boolean(rawIssues.interrupted),
+  };
+  const hasAnyIssue = issues.earlyWake || issues.insomnia || issues.interrupted;
+
+  return {
+    date: raw.date,
+    mood:
+      raw.mood === 'low' || raw.mood === 'crisis' ? raw.mood : 'normal',
+    moodTrigger: typeof raw.moodTrigger === 'string' ? raw.moodTrigger : '',
+    behaviors,
+    sleep: {
+      normal: hasAnyIssue ? false : Boolean(rawSleep.normal ?? true),
+      issues,
+      hours:
+        typeof rawSleep.hours === 'number' && Number.isFinite(rawSleep.hours)
+          ? rawSleep.hours
+          : null,
+    },
+    medication:
+      raw.medication === 'onTime' ||
+      raw.medication === 'missed' ||
+      raw.medication === 'sideEffect'
+        ? raw.medication
+        : 'unset',
+    notes: typeof raw.notes === 'string' ? raw.notes : '',
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
+  };
+}
+
+export function validateBackupPayload(raw: unknown): {
+  valid: boolean;
+  records?: RecordsMap;
+  settings?: Partial<AppSettings>;
+  count?: number;
+  error?: string;
+} {
+  if (!raw || typeof raw !== 'object') {
+    return { valid: false, error: 'JSON 格式不正確，請選擇本工具匯出的備份檔案。' };
+  }
+  const obj = raw as Record<string, unknown>;
+  const sourceRecords =
+    obj.records && typeof obj.records === 'object'
+      ? (obj.records as Record<string, unknown>)
+      : obj;
+
+  const validRecords: RecordsMap = {};
+  for (const [key, val] of Object.entries(sourceRecords)) {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(key) && isValidEntry(val)) {
+      validRecords[key] = normalizeEntry({ ...val, date: key });
+    }
+  }
+
+  const count = Object.keys(validRecords).length;
+  if (count === 0) {
+    return {
+      valid: false,
+      error: '備份檔中找不到有效的每日紀錄資料。',
+    };
+  }
+
+  let settings: Partial<AppSettings> | undefined;
+  if (obj.settings && typeof obj.settings === 'object') {
+    const s = obj.settings as Record<string, unknown>;
+    settings = {
+      ...(typeof s.gasWebAppUrl === 'string' ? { gasWebAppUrl: s.gasWebAppUrl } : {}),
+      ...(typeof s.autoUploadWeekly === 'boolean'
+        ? { autoUploadWeekly: s.autoUploadWeekly }
+        : {}),
+      ...(typeof s.lastUploadAt === 'string' || s.lastUploadAt === null
+        ? { lastUploadAt: s.lastUploadAt as string | null }
+        : {}),
+      ...(typeof s.lastUploadFilename === 'string' || s.lastUploadFilename === null
+        ? { lastUploadFilename: s.lastUploadFilename as string | null }
+        : {}),
+      ...(typeof s.lastUploadDateKey === 'string' || s.lastUploadDateKey === null
+        ? { lastUploadDateKey: s.lastUploadDateKey as string | null }
+        : {}),
+    };
+  }
+
+  return { valid: true, records: validRecords, settings, count };
+}
+
+export function createSeedRecords(todayStr: string = getLocalDateString()): RecordsMap {
+  const mk = (
+    offset: number,
+    overrides: Partial<Omit<DailyEntry, 'date'>>
+  ): DailyEntry => {
+    const date = shiftDateString(todayStr, offset);
+    const base = createEmptyEntry(date);
+    return normalizeEntry({
+      ...base,
+      ...overrides,
+      date,
+      updatedAt: `${date}T21:30:00.000Z`,
+    });
+  };
+
+  const entries: DailyEntry[] = [
+    mk(-6, {
+      mood: 'normal',
+      sleep: { normal: true, issues: { earlyWake: false, insomnia: false, interrupted: false }, hours: 7.5 },
+      medication: 'onTime',
+      notes: '去公園散步二十分鐘，感覺還不錯。',
+    }),
+    mk(-5, {
+      mood: 'low',
+      behaviors: {
+        ...createEmptyEntry('').behaviors,
+        avoid: { checked: true, note: '不想回朋友的訊息' },
+      },
+      sleep: { normal: false, issues: { earlyWake: false, insomnia: false, interrupted: true }, hours: 6 },
+      medication: 'onTime',
+      notes: '下午稍微低落，晚上有泡熱茶喝。',
+    }),
+    mk(-4, {
+      mood: 'normal',
+      behaviors: {
+        ...createEmptyEntry('').behaviors,
+        spending: { checked: true, note: '晚上滑手機買了小夜燈', amount: '680' },
+      },
+      sleep: { normal: true, issues: { earlyWake: false, insomnia: false, interrupted: false }, hours: 7 },
+      medication: 'onTime',
+      notes: '精神尚可。',
+    }),
+    mk(-3, {
+      mood: 'low',
+      behaviors: {
+        ...createEmptyEntry('').behaviors,
+        fear: { checked: true, note: '搭捷運人很多有點緊繃' },
+        avoid: { checked: true, note: '提早兩站下車走路' },
+      },
+      sleep: { normal: false, issues: { earlyWake: true, insomnia: false, interrupted: false }, hours: 5.5 },
+      medication: 'onTime',
+      notes: '想問醫生如果白天容易緊張可以怎麼調整。',
+    }),
+    mk(-2, {
+      mood: 'low',
+      behaviors: {
+        ...createEmptyEntry('').behaviors,
+        secret: { checked: true, note: '最近比較不敢和家人提工作壓力' },
+      },
+      sleep: { normal: true, issues: { earlyWake: false, insomnia: false, interrupted: false }, hours: 7 },
+      medication: 'onTime',
+      notes: '有比前一天舒服一點。',
+    }),
+    mk(-1, {
+      mood: 'normal',
+      sleep: { normal: false, issues: { earlyWake: false, insomnia: true, interrupted: false }, hours: 6.5 },
+      medication: 'onTime',
+      notes: '睡前聽輕音樂比較好入睡。',
+    }),
+  ];
+
+  const map: RecordsMap = {};
+  for (const e of entries) {
+    map[e.date] = e;
+  }
+  return map;
+}

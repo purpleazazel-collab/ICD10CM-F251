@@ -1,0 +1,361 @@
+import { ChangeEvent, useEffect, useRef, useState } from 'react';
+import {
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  Download,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import { AppSettings, RecordsMap, validateBackupPayload } from '../utils/wellness';
+import { APPS_SCRIPT_SAMPLE, downloadTextFile } from '../utils/storage';
+
+interface SettingsModalProps {
+  open: boolean;
+  onClose: () => void;
+  settings: AppSettings;
+  onSaveSettings: (next: AppSettings) => void;
+  records: RecordsMap;
+  onImportBackup: (records: RecordsMap, settings?: Partial<AppSettings>) => void;
+  onClearAllRecords: () => void;
+}
+
+export function SettingsModal({
+  open,
+  onClose,
+  settings,
+  onSaveSettings,
+  records,
+  onImportBackup,
+  onClearAllRecords,
+}: SettingsModalProps) {
+  const [urlInput, setUrlInput] = useState(settings.gasWebAppUrl);
+  const [autoUpload, setAutoUpload] = useState(settings.autoUploadWeekly);
+  const [savedToast, setSavedToast] = useState(false);
+  const [backupMessage, setBackupMessage] = useState<{ ok: boolean; text: string } | null>(null);
+  const [showGuide, setShowGuide] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setUrlInput(settings.gasWebAppUrl);
+      setAutoUpload(settings.autoUploadWeekly);
+      setSavedToast(false);
+      setBackupMessage(null);
+      setConfirmClear(false);
+    }
+  }, [open, settings.gasWebAppUrl, settings.autoUploadWeekly]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
+  if (!open) return null;
+
+  const handleSave = () => {
+    onSaveSettings({
+      ...settings,
+      gasWebAppUrl: urlInput.trim(),
+      autoUploadWeekly: autoUpload,
+    });
+    setSavedToast(true);
+    setTimeout(() => setSavedToast(false), 2000);
+  };
+
+  const handleExportJson = () => {
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      app: '暖暖身心日記',
+      records,
+      settings,
+    };
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    downloadTextFile(
+      `暖暖身心日記_完整備份_${dateStamp}.json`,
+      JSON.stringify(payload, null, 2),
+      'application/json;charset=utf-8'
+    );
+    setBackupMessage({
+      ok: true,
+      text: `已匯出 ${Object.keys(records).length} 天的完整備份檔案。`,
+    });
+  };
+
+  const handleImportFile = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as unknown;
+      const result = validateBackupPayload(parsed);
+      if (!result.valid || !result.records) {
+        setBackupMessage({ ok: false, text: result.error ?? '無法匯入此檔案。' });
+        return;
+      }
+      onImportBackup(result.records, result.settings);
+      setBackupMessage({
+        ok: true,
+        text: `已成功匯入 ${result.count} 天的紀錄！`,
+      });
+    } catch {
+      setBackupMessage({
+        ok: false,
+        text: '檔案不是有效的 JSON 格式，請重新確認。',
+      });
+    }
+  };
+
+  const handleCopyScript = async () => {
+    try {
+      await navigator.clipboard.writeText(APPS_SCRIPT_SAMPLE);
+      setCopiedCode(true);
+      setTimeout(() => setCopiedCode(false), 2000);
+    } catch {
+      setCopiedCode(false);
+    }
+  };
+
+  const formattedLastUpload = settings.lastUploadAt
+    ? new Date(settings.lastUploadAt).toLocaleString('zh-TW', {
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+      })
+    : '尚未上傳過';
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#5C4B3B]/45 backdrop-blur-xs"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="settings-modal-title"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="animate-pop-in storybook-card w-full max-w-xl max-h-[88vh] flex flex-col overflow-hidden">
+        {/* Header */}
+        <div className="flex items-center justify-between gap-3 p-5 border-b border-[#EFE3D3]">
+          <h2 id="settings-modal-title" className="text-lg sm:text-xl font-bold text-[#5C4B3B]">
+            設定與資料備份
+          </h2>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="關閉設定視窗"
+            className="btn-bouncy min-h-[44px] min-w-[44px] rounded-xl bg-[#F5EBDE] hover:bg-[#EADBC8] text-[#5C4B3B] flex items-center justify-center shrink-0"
+          >
+            <X className="w-5 h-5" aria-hidden="true" />
+          </button>
+        </div>
+
+        {/* Body */}
+        <div className="flex-1 overflow-auto p-5 space-y-6">
+          {/* Google Drive Apps Script Upload Section */}
+          <div className="space-y-3">
+            <h3 className="text-base font-bold text-[#5C4B3B]">
+              Google 雲端硬碟自動上傳
+            </h3>
+
+            <div>
+              <label
+                htmlFor="gas-url-input"
+                className="block text-sm font-bold text-[#7E6B58] mb-1.5"
+              >
+                Google Apps Script Web App 網址
+              </label>
+              <input
+                id="gas-url-input"
+                type="url"
+                value={urlInput}
+                onChange={(e) => setUrlInput(e.target.value)}
+                placeholder="https://script.google.com/macros/s/....../exec"
+                className="w-full min-h-[44px] rounded-xl bg-[#FAF4EC] border border-[#E5D3BC] px-3.5 py-2 text-sm text-[#5C4B3B] placeholder:text-[#A48F7C] focus:bg-[#FFFDFA] focus:border-[#74BA99] focus:outline-none"
+              />
+            </div>
+
+            <div className="flex items-start justify-between gap-3 pt-1">
+              <div className="min-w-0">
+                <label
+                  htmlFor="auto-upload-toggle"
+                  className="text-sm font-bold text-[#5C4B3B] cursor-pointer block"
+                >
+                  每週日（或每滿 7 天打開網頁時）自動觸發上傳本週報表
+                </label>
+                <p className="text-xs text-[#7E6B58] mt-1 tabular-nums">
+                  上次上傳時間：{formattedLastUpload}
+                  {settings.lastUploadFilename ? `（${settings.lastUploadFilename}）` : ''}
+                </p>
+              </div>
+              <button
+                id="auto-upload-toggle"
+                type="button"
+                role="switch"
+                aria-checked={autoUpload}
+                onClick={() => setAutoUpload((prev) => !prev)}
+                className={`btn-bouncy relative inline-flex h-8 w-14 shrink-0 items-center rounded-full border-2 transition-colors ${
+                  autoUpload
+                    ? 'bg-[#8FD4B3] border-[#5BB68B]'
+                    : 'bg-[#E9DDD0] border-[#D3C0AA]'
+                }`}
+              >
+                <span
+                  className={`inline-block h-5 w-5 rounded-full bg-[#FFFDFA] shadow-sm transition-transform ${
+                    autoUpload ? 'translate-x-7' : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={handleSave}
+                className="btn-bouncy choice-lip min-h-[44px] px-5 py-2 rounded-2xl bg-[#B8E6D0] border-2 border-[#76C9A2] text-[#1E5C3E] font-bold text-sm inline-flex items-center gap-2"
+              >
+                {savedToast ? <Check className="w-4 h-4" aria-hidden="true" /> : null}
+                {savedToast ? '已儲存設定' : '儲存上傳設定'}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowGuide((prev) => !prev)}
+                className="btn-bouncy min-h-[44px] px-3 py-2 rounded-xl text-sm font-bold text-[#7E6B58] hover:text-[#5C4B3B] hover:bg-[#F5EBDE] inline-flex items-center gap-1"
+              >
+                查看 Apps Script 範例
+                {showGuide ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+              </button>
+            </div>
+
+            {showGuide && (
+              <div className="animate-pop-in rounded-2xl bg-[#FAF4EC] border border-[#E5D3BC] p-3.5 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs font-bold text-[#5C4B3B]">
+                    貼入 Google Apps Script → 部署為「網頁應用程式」（存取權限：所有人）
+                  </p>
+                  <button
+                    type="button"
+                    onClick={handleCopyScript}
+                    className="btn-bouncy px-2.5 py-1 rounded-lg bg-[#FFFDFA] border border-[#DEC9B1] text-xs font-bold text-[#5C4B3B] inline-flex items-center gap-1 shrink-0"
+                  >
+                    {copiedCode ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    {copiedCode ? '已複製' : '複製程式碼'}
+                  </button>
+                </div>
+                <pre className="text-[11px] leading-relaxed font-mono text-[#5C4B3B] overflow-x-auto bg-[#FFFDFA] p-2.5 rounded-xl border border-[#EDE0D0]">
+                  {APPS_SCRIPT_SAMPLE}
+                </pre>
+              </div>
+            )}
+          </div>
+
+          <hr className="border-[#EFE3D3]" />
+
+          {/* JSON Backup & Restore Section */}
+          <div className="space-y-3">
+            <div>
+              <h3 className="text-base font-bold text-[#5C4B3B]">備份與還原</h3>
+              <p className="text-xs sm:text-sm text-[#7E6B58] mt-0.5">
+                所有紀錄都儲存在這台裝置的瀏覽器中，建議定期匯出 JSON 備份以免快取清除遺失。
+              </p>
+            </div>
+
+            <div className="flex flex-wrap gap-2.5">
+              <button
+                type="button"
+                onClick={handleExportJson}
+                className="btn-bouncy choice-lip min-h-[44px] px-4 py-2 rounded-2xl bg-[#DCEFFA] border-2 border-[#8DC9EA] text-[#235F80] font-bold text-sm inline-flex items-center gap-2"
+              >
+                <Download className="w-4 h-4" aria-hidden="true" />
+                匯出全部資料 (JSON)
+              </button>
+
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="btn-bouncy choice-lip min-h-[44px] px-4 py-2 rounded-2xl bg-[#FFF0C2] border-2 border-[#E6C56B] text-[#6B5215] font-bold text-sm inline-flex items-center gap-2"
+              >
+                <Upload className="w-4 h-4" aria-hidden="true" />
+                匯入備份 (JSON)
+              </button>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="application/json,.json"
+                onChange={handleImportFile}
+                className="hidden"
+                aria-label="選擇 JSON 備份檔案"
+              />
+            </div>
+
+            {backupMessage && (
+              <p
+                role="status"
+                className={`text-sm font-bold px-3.5 py-2 rounded-xl ${
+                  backupMessage.ok
+                    ? 'bg-[#E8F8F0] text-[#236B4A] border border-[#96DAB8]'
+                    : 'bg-[#FFEBF0] text-[#942B49] border border-[#F2A3B8]'
+                }`}
+              >
+                {backupMessage.text}
+              </p>
+            )}
+          </div>
+
+          <hr className="border-[#EFE3D3]" />
+
+          {/* Clear records (with inline confirmation, no window.confirm) */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <p className="text-xs text-[#7E6B58]">
+              目前共有 <strong className="text-[#5C4B3B] tabular-nums">{Object.keys(records).length}</strong> 天紀錄
+            </p>
+            {!confirmClear ? (
+              <button
+                type="button"
+                onClick={() => setConfirmClear(true)}
+                className="btn-bouncy min-h-[40px] px-3 py-1.5 rounded-xl text-xs font-bold text-[#A63455] hover:bg-[#FFEBF0] inline-flex items-center gap-1.5"
+              >
+                <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                清除全部紀錄
+              </button>
+            ) : (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setConfirmClear(false)}
+                  className="btn-bouncy min-h-[38px] px-3 py-1 rounded-xl text-xs font-bold text-[#7E6B58] bg-[#F5EBDE]"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClearAllRecords();
+                    setConfirmClear(false);
+                    setBackupMessage({ ok: true, text: '已清除全部紀錄，現在可以重新開始喔。' });
+                  }}
+                  className="btn-bouncy min-h-[38px] px-3 py-1 rounded-xl text-xs font-bold text-white bg-[#D95378]"
+                >
+                  確定清除
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

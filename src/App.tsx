@@ -1,0 +1,471 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ChevronLeft,
+  ChevronRight,
+  CloudUpload,
+  Download,
+  FileText,
+  Settings,
+} from 'lucide-react';
+import {
+  AppSettings,
+  DailyEntry,
+  RecordsMap,
+  buildWeeklyReport,
+  calculateCheckCount,
+  createEmptyEntry,
+  formatChineseDate,
+  getDateRangeEndingAt,
+  getLightInfo,
+  getLocalDateString,
+  getWeekdayLabel,
+  shiftDateString,
+  shouldAutoUploadWeekly,
+} from './utils/wellness';
+import {
+  downloadTextFile,
+  loadRecords,
+  loadSettings,
+  saveRecords,
+  saveSettings,
+  uploadReportToGas,
+} from './utils/storage';
+import { MoodMascot } from './components/CuteIllustrations';
+import { DailyForm } from './components/DailyForm';
+import { TrendChartCard } from './components/TrendChartCard';
+import { MarkdownPreviewModal } from './components/MarkdownPreviewModal';
+import { SettingsModal } from './components/SettingsModal';
+
+export default function App() {
+  const todayStr = useMemo(() => getLocalDateString(), []);
+  const [records, setRecords] = useState<RecordsMap>(() => loadRecords());
+  const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
+  const [selectedDate, setSelectedDate] = useState<string>(todayStr);
+  const [saveHint, setSaveHint] = useState<string>('已自動儲存於本機');
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [uploadNotice, setUploadNotice] = useState<{ ok: boolean; message: string } | null>(null);
+  const [autoBanner, setAutoBanner] = useState<string | null>(null);
+  const autoUploadTriggeredRef = useRef(false);
+
+  const currentEntry: DailyEntry = useMemo(
+    () => records[selectedDate] ?? createEmptyEntry(selectedDate),
+    [records, selectedDate]
+  );
+
+  const checkCount = useMemo(() => calculateCheckCount(currentEntry), [currentEntry]);
+  const lightInfo = useMemo(() => getLightInfo(checkCount), [checkCount]);
+
+  // Weekly report covers the most recent 7 days ending today (or selectedDate if viewing ahead)
+  const reportEndDate = selectedDate > todayStr ? selectedDate : todayStr;
+  const weeklyReport = useMemo(
+    () => buildWeeklyReport(records, reportEndDate),
+    [records, reportEndDate]
+  );
+
+  const quickDates = useMemo(
+    () => getDateRangeEndingAt(todayStr, 7),
+    [todayStr]
+  );
+
+  // Persist records changes
+  const handleEntryChange = useCallback(
+    (next: DailyEntry) => {
+      const stamped: DailyEntry = {
+        ...next,
+        updatedAt: new Date().toISOString(),
+      };
+      setRecords((prev) => {
+        const updated = { ...prev, [stamped.date]: stamped };
+        saveRecords(updated);
+        return updated;
+      });
+      setSaveHint('已自動儲存');
+    },
+    []
+  );
+
+  const handleSaveSettings = useCallback((next: AppSettings) => {
+    setSettings(next);
+    saveSettings(next);
+  }, []);
+
+  const handleUploadWeekly = useCallback(
+    async (isAuto = false) => {
+      setUploading(true);
+      setUploadNotice(null);
+      const result = await uploadReportToGas(
+        settings.gasWebAppUrl,
+        weeklyReport.filename,
+        weeklyReport.content
+      );
+      setUploading(false);
+      setUploadNotice(result);
+
+      if (result.ok) {
+        const now = new Date();
+        const nextSettings: AppSettings = {
+          ...settings,
+          lastUploadAt: now.toISOString(),
+          lastUploadFilename: weeklyReport.filename,
+          lastUploadDateKey: getLocalDateString(now),
+        };
+        setSettings(nextSettings);
+        saveSettings(nextSettings);
+        if (isAuto) {
+          setAutoBanner(`已自動上傳本週報表「${weeklyReport.filename}」至 Google 雲端硬碟。`);
+        }
+      } else if (isAuto) {
+        setAutoBanner(`每週自動上傳未完成：${result.message}`);
+      }
+    },
+    [settings, weeklyReport.content, weeklyReport.filename]
+  );
+
+  // Auto-trigger weekly upload on Sunday or >= 7 days since last upload
+  useEffect(() => {
+    if (autoUploadTriggeredRef.current) return;
+    if (shouldAutoUploadWeekly(settings)) {
+      autoUploadTriggeredRef.current = true;
+      void handleUploadWeekly(true);
+    }
+  }, [settings, handleUploadWeekly]);
+
+  const handleDownloadWeekly = useCallback(() => {
+    downloadTextFile(
+      weeklyReport.filename,
+      weeklyReport.content,
+      'text/markdown;charset=utf-8'
+    );
+  }, [weeklyReport.filename, weeklyReport.content]);
+
+  const handleImportBackup = useCallback(
+    (importedRecords: RecordsMap, importedSettings?: Partial<AppSettings>) => {
+      setRecords((prev) => {
+        const merged = { ...prev, ...importedRecords };
+        saveRecords(merged);
+        return merged;
+      });
+      if (importedSettings) {
+        setSettings((prev) => {
+          const merged = { ...prev, ...importedSettings };
+          saveSettings(merged);
+          return merged;
+        });
+      }
+    },
+    []
+  );
+
+  const handleClearAllRecords = useCallback(() => {
+    const empty: RecordsMap = {};
+    setRecords(empty);
+    saveRecords(empty);
+    setSaveHint('已清除全部紀錄');
+  }, []);
+
+  const isToday = selectedDate === todayStr;
+
+  return (
+    <div className="min-h-screen flex flex-col">
+      {/* Compact sticky top status header (<= 15% mobile viewport height) */}
+      <header className="sticky top-0 z-30 bg-[#FFF9F0]/92 backdrop-blur-md border-b-2 border-[#EADBC8]">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-[74px] sm:h-[82px] flex items-center justify-between gap-3">
+          {/* Left: Mascot + Brand/Status */}
+          <div className="flex items-center gap-2.5 sm:gap-3.5 min-w-0">
+            <MoodMascot
+              level={lightInfo.level}
+              className="w-12 h-12 sm:w-14 sm:h-14 shrink-0"
+            />
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <h1 className="text-base sm:text-xl font-black text-[#5C4B3B] tracking-tight whitespace-nowrap truncate">
+                  暖暖身心日記
+                </h1>
+                <span
+                  data-testid="status-light-badge"
+                  className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border-2 text-xs font-bold whitespace-nowrap shrink-0 tabular-nums ${lightInfo.bgClass} ${lightInfo.borderClass} ${lightInfo.textClass}`}
+                >
+                  {lightInfo.label} · {checkCount} 勾
+                </span>
+              </div>
+              <p
+                data-testid="status-message"
+                className={`text-xs sm:text-sm font-bold truncate ${lightInfo.textClass}`}
+              >
+                <span className="sm:hidden tabular-nums">{lightInfo.shortLabel} {checkCount} 勾 · </span>
+                {lightInfo.message}
+              </p>
+            </div>
+          </div>
+
+          {/* Right: Settings Button */}
+          <button
+            type="button"
+            onClick={() => setSettingsOpen(true)}
+            aria-label="設定"
+            className="btn-bouncy choice-lip min-h-[44px] px-3.5 sm:px-4 py-2 rounded-2xl bg-[#FFFDFA] border-2 border-[#DEC9B1] hover:border-[#C9AC8E] text-[#5C4B3B] font-bold text-sm inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+          >
+            <Settings className="w-4 h-4" aria-hidden="true" />
+            <span>設定</span>
+          </button>
+        </div>
+      </header>
+
+      <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 py-5 sm:py-7 space-y-5">
+        {/* Auto-upload notification banner */}
+        {autoBanner && (
+          <div
+            role="status"
+            className="animate-pop-in rounded-2xl bg-[#E8F8F0] border-2 border-[#96DAB8] px-4 py-3 flex items-center justify-between gap-3 text-sm font-bold text-[#236B4A]"
+          >
+            <span>{autoBanner}</span>
+            <button
+              type="button"
+              onClick={() => setAutoBanner(null)}
+              className="btn-bouncy px-2.5 py-1 rounded-lg bg-[#FFFDFA] text-[#236B4A] text-xs whitespace-nowrap shrink-0"
+            >
+              知道了
+            </button>
+          </div>
+        )}
+
+        {/* Date Picker & Quick 7-Day Strip */}
+        <section className="storybook-card p-4 sm:p-5 space-y-3.5" aria-label="日期選擇">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2 min-w-0">
+              <button
+                type="button"
+                aria-label="前一天"
+                onClick={() => setSelectedDate((d) => shiftDateString(d, -1))}
+                className="btn-bouncy choice-lip min-h-[44px] min-w-[44px] rounded-xl bg-[#FAF4EC] border-2 border-[#E5D3BC] hover:bg-[#F3E7D8] text-[#5C4B3B] flex items-center justify-center shrink-0"
+              >
+                <ChevronLeft className="w-5 h-5" aria-hidden="true" />
+              </button>
+
+              <div className="min-w-0 px-1">
+                <p className="text-base sm:text-lg font-black text-[#5C4B3B] leading-tight whitespace-nowrap">
+                  {formatChineseDate(selectedDate)}
+                </p>
+                <p className="text-xs text-[#7E6B58] mt-0.5 tabular-nums">
+                  {isToday ? '今天' : '補記日期'} · {saveHint}
+                </p>
+              </div>
+
+              <button
+                type="button"
+                aria-label="後一天"
+                onClick={() => setSelectedDate((d) => shiftDateString(d, 1))}
+                className="btn-bouncy choice-lip min-h-[44px] min-w-[44px] rounded-xl bg-[#FAF4EC] border-2 border-[#E5D3BC] hover:bg-[#F3E7D8] text-[#5C4B3B] flex items-center justify-center shrink-0"
+              >
+                <ChevronRight className="w-5 h-5" aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <input
+                type="date"
+                aria-label="選擇紀錄日期"
+                value={selectedDate}
+                onChange={(e) => {
+                  if (/^\d{4}-\d{2}-\d{2}$/.test(e.target.value)) {
+                    setSelectedDate(e.target.value);
+                  }
+                }}
+                className="min-h-[44px] rounded-xl bg-[#FAF4EC] border-2 border-[#E5D3BC] px-3 py-1.5 text-sm font-bold text-[#5C4B3B] tabular-nums focus:bg-[#FFFDFA] focus:border-[#75B9DE] focus:outline-none"
+              />
+              {!isToday && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedDate(todayStr)}
+                  className="btn-bouncy choice-lip min-h-[44px] px-3.5 py-2 rounded-xl bg-[#DCEFFA] border-2 border-[#9AD3F0] text-[#235F80] text-sm font-bold whitespace-nowrap shrink-0"
+                >
+                  回到今天
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* 7-day quick selector */}
+          <div className="grid grid-cols-7 gap-1.5 sm:gap-2">
+            {quickDates.map((dateStr) => {
+              const entry = records[dateStr];
+              const count = entry ? calculateCheckCount(entry) : null;
+              const info = count !== null ? getLightInfo(count) : null;
+              const active = dateStr === selectedDate;
+              return (
+                <button
+                  key={dateStr}
+                  type="button"
+                  onClick={() => setSelectedDate(dateStr)}
+                  aria-label={`${formatChineseDate(dateStr)}${count !== null ? `，${count} 勾` : '，未紀錄'}`}
+                  aria-current={active ? 'date' : undefined}
+                  className={`btn-bouncy min-h-[58px] px-1 py-1.5 rounded-2xl border-2 flex flex-col items-center justify-center gap-0.5 tabular-nums ${
+                    active
+                      ? 'bg-[#5C4B3B] border-[#4A3B2D] text-[#FFF9F0] shadow-[0_3px_0_rgba(74,59,45,0.35)]'
+                      : 'bg-[#FAF4EC] border-[#EAE0D2] text-[#5C4B3B] hover:border-[#D4BE9F]'
+                  }`}
+                >
+                  <span className="text-[11px] opacity-80 whitespace-nowrap">
+                    {dateStr === todayStr ? '今天' : getWeekdayLabel(dateStr)}
+                  </span>
+                  <span className="text-sm font-black leading-none">
+                    {Number(dateStr.slice(8, 10))}
+                  </span>
+                  <span
+                    className={`w-2.5 h-2.5 rounded-full mt-0.5 border ${
+                      info
+                        ? 'border-white/70'
+                        : active
+                          ? 'bg-transparent border-[#FFF9F0]/40'
+                          : 'bg-transparent border-[#CDB9A2]'
+                    }`}
+                    style={info ? { backgroundColor: info.accentHex } : undefined}
+                    aria-hidden="true"
+                  />
+                </button>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* Main 2-column desktop layout */}
+        <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.15fr)_minmax(420px,0.95fr)] gap-5 items-start">
+          {/* Left column: Daily Check-in Form */}
+          <DailyForm entry={currentEntry} onChange={handleEntryChange} />
+
+          {/* Right column: Trend Chart & Weekly Markdown Report */}
+          <div className="space-y-5 lg:sticky lg:top-[102px]">
+            <TrendChartCard
+              records={records}
+              endDate={reportEndDate}
+              selectedDate={selectedDate}
+              onSelectDate={setSelectedDate}
+            />
+
+            {/* Weekly Report Card */}
+            <section className="storybook-card p-5 sm:p-6 space-y-4" aria-labelledby="report-heading">
+              <div>
+                <h2 id="report-heading" className="text-lg sm:text-xl font-bold text-[#5C4B3B]">
+                  每週 Markdown 報表
+                </h2>
+                <p className="text-xs sm:text-sm text-[#7E6B58] mt-0.5 tabular-nums">
+                  {weeklyReport.startDate} 至 {weeklyReport.endDate} · 已紀錄 {weeklyReport.stats.recordedDays} 天
+                </p>
+              </div>
+
+              {/* Compact summary grid */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-2 gap-2.5 text-sm tabular-nums">
+                <div className="rounded-2xl bg-[#EBF7FD] px-3.5 py-2.5">
+                  <p className="text-xs text-[#235F80]">淺藍 / 綠燈天數</p>
+                  <p className="text-lg font-black text-[#235F80]">
+                    {weeklyReport.stats.lightCounts.calm + weeklyReport.stats.lightCounts.green} 天
+                  </p>
+                </div>
+                <div className="rounded-2xl bg-[#FFF0E2] px-3.5 py-2.5">
+                  <p className="text-xs text-[#964912]">橘 / 紅燈天數</p>
+                  <p className="text-lg font-black text-[#964912]">
+                    {weeklyReport.stats.lightCounts.orange + weeklyReport.stats.lightCounts.red} 天
+                  </p>
+                </div>
+                <div className="rounded-2xl bg-[#F5EBDE] px-3.5 py-2.5">
+                  <p className="text-xs text-[#7E6B58]">平均睡眠時數</p>
+                  <p className="text-lg font-black text-[#5C4B3B]">
+                    {weeklyReport.stats.avgSleepHours !== null
+                      ? `${weeklyReport.stats.avgSleepHours} 小時`
+                      : '尚無資料'}
+                  </p>
+                </div>
+                <div className="rounded-2xl bg-[#FFEBF0] px-3.5 py-2.5">
+                  <p className="text-xs text-[#942B49]">最高異常勾數</p>
+                  <p className="text-lg font-black text-[#942B49]">
+                    {weeklyReport.stats.recordedDays > 0
+                      ? `${weeklyReport.stats.maxChecks} 勾`
+                      : '尚無資料'}
+                  </p>
+                </div>
+              </div>
+
+              <div className="space-y-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUploadNotice(null);
+                    setPreviewOpen(true);
+                  }}
+                  className="btn-bouncy choice-lip w-full min-h-[48px] px-4 py-2.5 rounded-2xl bg-[#FFF0C2] border-2 border-[#E6C56B] text-[#6B5215] font-bold text-sm inline-flex items-center justify-center gap-2"
+                >
+                  <FileText className="w-4 h-4" aria-hidden="true" />
+                  預覽與複製 Markdown
+                </button>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={handleDownloadWeekly}
+                    className="btn-bouncy choice-lip min-h-[46px] px-4 py-2.5 rounded-2xl bg-[#DCEFFA] border-2 border-[#8DC9EA] text-[#235F80] font-bold text-sm inline-flex items-center justify-center gap-2 whitespace-nowrap"
+                  >
+                    <Download className="w-4 h-4" aria-hidden="true" />
+                    下載 .md 檔案
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={uploading}
+                    onClick={() => void handleUploadWeekly(false)}
+                    className="btn-bouncy choice-lip min-h-[46px] px-4 py-2.5 rounded-2xl bg-[#B8E6D0] border-2 border-[#76C9A2] text-[#1E5C3E] font-bold text-sm inline-flex items-center justify-center gap-2 whitespace-nowrap disabled:opacity-60"
+                  >
+                    <CloudUpload className="w-4 h-4" aria-hidden="true" />
+                    {uploading ? '上傳中……' : '上傳至 Google 雲端硬碟'}
+                  </button>
+                </div>
+              </div>
+
+              {uploadNotice && !previewOpen && (
+                <p
+                  role="status"
+                  className={`text-sm font-bold px-3.5 py-2.5 rounded-xl ${
+                    uploadNotice.ok
+                      ? 'bg-[#E8F8F0] text-[#236B4A] border border-[#96DAB8]'
+                      : 'bg-[#FFEBF0] text-[#942B49] border border-[#F2A3B8]'
+                  }`}
+                >
+                  {uploadNotice.message}
+                </p>
+              )}
+            </section>
+          </div>
+        </div>
+      </main>
+
+      <footer className="max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 text-center text-xs text-[#9C8269]">
+        暖暖身心日記 · 資料僅儲存在您的裝置瀏覽器中，需要幫忙時隨時可以撥打台灣安心專線 1925
+      </footer>
+
+      <MarkdownPreviewModal
+        open={previewOpen}
+        onClose={() => setPreviewOpen(false)}
+        filename={weeklyReport.filename}
+        content={weeklyReport.content}
+        stats={weeklyReport.stats}
+        startDate={weeklyReport.startDate}
+        endDate={weeklyReport.endDate}
+        onDownload={handleDownloadWeekly}
+        onUpload={() => void handleUploadWeekly(false)}
+        uploading={uploading}
+        uploadNotice={uploadNotice}
+      />
+
+      <SettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        settings={settings}
+        onSaveSettings={handleSaveSettings}
+        records={records}
+        onImportBackup={handleImportBackup}
+        onClearAllRecords={handleClearAllRecords}
+      />
+    </div>
+  );
+}

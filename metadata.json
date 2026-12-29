@@ -1,0 +1,6 @@
+{
+  "name": "暖暖身心日記",
+  "description": "溫馨繪本風的每日身心狀況紀錄工具，支援異常勾數統計、趨勢曲線圖、每週 Markdown 報表與 Google 雲端硬碟自動上傳。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
